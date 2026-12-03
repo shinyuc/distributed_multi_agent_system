@@ -1,0 +1,9 @@
+# Deliberately smoke-only. The underlying configurations describe 300 seconds.
+name: same_side_toy_smoke
+runner: diagnostics.study48.run_pilot
+runner_args: ["--snapshot-every", "1", "--max-steps", "1000", "--log-first-qps", "2"]
+scenarios:
+  - id: ellipse
+    base_config: configs/same_side_ellipse.yaml
+  - id: circle
+    base_config: configs/same_side_circle.yaml
