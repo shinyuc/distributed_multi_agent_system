@@ -24,10 +24,12 @@ GRAPH = GraphParameters(d_c=1.25, epsilon_c=0.25)  # R = 1 exactly.
 ATOL = 2e-14
 
 
-def test_two_agent_closed_form():
-    positions = {27: (0.3, 0.4), -6: (0.0, 0.0)}
-    result = connectivity_reference(positions, graph=GRAPH)
-    ids, adjacency, laplacian = weighted_connectivity_matrices(positions, graph=GRAPH)
+@pytest.mark.parametrize("support", [1.0, 2.0])
+def test_two_agent_closed_form(support):
+    graph = GraphParameters(support + 0.25, 0.25)
+    positions = {27: (0.3 * support, 0.4 * support), -6: (0.0, 0.0)}
+    result = connectivity_reference(positions, graph=graph)
+    ids, adjacency, laplacian = weighted_connectivity_matrices(positions, graph=graph)
 
     # The nonzero eigenvalue is 2w. Differentiate it in the radial coordinate
     # of this two-node graph and apply the radial direction to get each row.
@@ -35,13 +37,15 @@ def test_two_agent_closed_form():
     exponential = 2.0 ** ((1.0 - radius**2) ** 2)
     weight = exponential - 1.0
     radial_derivative = -8.0 * radius * (1.0 - radius**2) * log(2.0) * exponential
-    row = radial_derivative * np.array([-0.6, -0.8])
+    row = radial_derivative * np.array([-0.6, -0.8]) / support
 
     assert ids == result.agent_ids == (-6, 27)
     assert result.spectral_case == "simple"
     assert result.weighted_connected and result.eigenvalue_valid and result.direction_valid and result.gradient_valid
     assert result.weighted_edges == ((-6, 27),)
     assert result.spectral_gap is None
+    assert result.lower_spectral_gap == pytest.approx(2.0 * weight, rel=0, abs=ATOL)
+    assert result.upper_gap_case is None and result.lower_gap_sensitive is False
     assert result.lambda_max == result.lambda_2 == pytest.approx(2.0 * weight, rel=0, abs=ATOL)
     np.testing.assert_allclose(adjacency, [[0.0, weight], [weight, 0.0]], rtol=0, atol=ATOL)
     np.testing.assert_allclose(laplacian, [[weight, -weight], [-weight, weight]], rtol=0, atol=ATOL)
@@ -162,6 +166,7 @@ def test_near_repeated_classification_and_configurable_tolerances():
     assert result.spectral_gap == pytest.approx(2.0 * (base - side), rel=0, abs=ATOL)
     assert result.multiplicity_tol < result.spectral_gap < result.near_tol
     assert result.spectral_case == "near_repeated"
+    assert result.upper_gap_case == "near_repeated" and result.lower_gap_sensitive is False
     assert result.direction_valid and result.gradient_valid
     assert result.fiedler_basis is None
     assert result.gradient.shape == (3, 2)
@@ -184,6 +189,68 @@ def test_disconnected_weighted_graph_with_connected_physical_graph():
     assert result.spectral_gap == pytest.approx(2.0 * weight, rel=0, abs=ATOL)
     assert not result.direction_valid and not result.gradient_valid
     assert result.fiedler is None and result.gradient is None and result.fiedler_basis is None
+
+
+def _weak_bridge(bridge):
+    positions = {10: (0.0, 0.0), 11: (0.25, 0.0), 40: (0.25 + bridge, 0.0), 41: (0.5 + bridge, 0.0)}
+    strong = np.expm1(log(2.0) * (1.0 - 0.25**2) ** 2)
+    weak = np.expm1(log(2.0) * (1.0 - bridge**2) ** 2)
+    # The antisymmetric block has trace 2(strong + weak) and determinant 2 strong weak.
+    exact = 2.0 * strong * weak / (strong + weak + sqrt(strong**2 + weak**2))
+    return positions, exact
+
+
+def test_connected_weak_bridge_retains_sensitive_direction_and_gradient():
+    positions, exact = _weak_bridge(0.973)
+    result = connectivity_reference(positions, graph=GRAPH)
+    assert result.weighted_connected and result.eigenvalue_valid
+    assert result.lambda_2 == pytest.approx(exact, rel=0, abs=ATOL)
+    assert result.lambda_2 == pytest.approx(2e-3, rel=0.025)
+    assert result.multiplicity_tol < result.lower_spectral_gap < result.near_tol < result.spectral_gap
+    assert result.spectral_case == result.upper_gap_case == "simple"
+    assert result.lower_gap_sensitive is True
+    assert result.direction_valid and result.gradient_valid
+
+    # The step stays far inside each edge's support. The tolerance allows
+    # second-order differencing error and eigensolve roundoff divided by h.
+    h = 1e-5
+    finite_difference = np.empty((4, 2))
+    for row, i in enumerate(result.agent_ids):
+        for axis in range(2):
+            delta = h * np.eye(2)[axis]
+            plus = connectivity_reference({**positions, i: tuple(positions[i] + delta)}, graph=GRAPH)
+            minus = connectivity_reference({**positions, i: tuple(positions[i] - delta)}, graph=GRAPH)
+            finite_difference[row, axis] = (plus.lambda_2 - minus.lambda_2) / (2 * h)
+    np.testing.assert_allclose(result.gradient, finite_difference, rtol=0, atol=1e-9)
+
+
+def test_connected_extreme_weak_bridge_invalidates_direction_and_gradient():
+    positions, exact = _weak_bridge(1.0 - 1e-6)
+    result = connectivity_reference(positions, graph=GRAPH)
+    assert result.weighted_edges == ((10, 11), (11, 40), (40, 41))
+    assert result.weighted_connected and result.eigenvalue_valid
+    assert result.spectral_case == "near_disconnected"
+    assert result.lambda_2 == pytest.approx(exact, rel=0, abs=ATOL)
+    assert 0 < result.lower_spectral_gap < result.multiplicity_tol < result.near_tol < result.spectral_gap
+    assert result.upper_gap_case == "simple" and result.lower_gap_sensitive is False
+    assert not result.direction_valid and not result.gradient_valid
+    assert result.fiedler is None and result.gradient is None and result.fiedler_basis is None
+
+
+@pytest.mark.parametrize(("edge", "sensitive", "case"), [(0.973, True, "repeated"), (1.0 - 1e-6, False, "near_disconnected")])
+def test_upper_multiplicity_is_classified_independently_of_lower_gap(edge, sensitive, case):
+    positions = {-3: (0.0, 0.0), 4: (edge, 0.0), 28: (edge / 2, sqrt(3) * edge / 2)}
+    result = connectivity_reference(positions, graph=GRAPH)
+    assert result.weighted_connected and result.eigenvalue_valid
+    assert result.spectral_case == case
+    assert result.upper_gap_case == "repeated"
+    assert result.lower_gap_sensitive is sensitive
+    assert not result.direction_valid and not result.gradient_valid
+    assert result.fiedler is None and result.gradient is None
+    if sensitive:
+        assert result.fiedler_basis.shape == (3, 2)
+    else:
+        assert result.fiedler_basis is None
 
 
 def test_insertion_order_and_relabeling_preserve_gradient_alignment():
@@ -233,10 +300,15 @@ def test_invalid_graph_distance_or_scale(d_c, epsilon_c):
         GraphParameters(d_c=d_c, epsilon_c=epsilon_c)
 
 
-def test_invalid_effective_tolerances_are_argument_errors():
-    tolerances = ReferenceTolerances(abs_multiplicity=1.0, rel_near=0.01)
-    with pytest.raises(ValueError, match="Effective spectral tolerances"):
-        connectivity_reference(_triangle(0.0), graph=GRAPH, tolerances=tolerances)
+@pytest.mark.parametrize("options", [
+    {"abs_multiplicity": 1.0, "rel_near": 0.01},
+    {"abs_multiplicity": 0.125, "rel_multiplicity": 0.125, "rel_near": 0.25},
+    {"abs_multiplicity": 0.0, "rel_multiplicity": 0.0},
+    {"abs_multiplicity": -1.0}, {"rel_multiplicity": float("nan")}, {"rel_near": float("inf")},
+])
+def test_invalid_reference_tolerances_are_construction_errors(options):
+    with pytest.raises(ValueError):
+        ReferenceTolerances(**options)
 
 
 @pytest.mark.parametrize("nonfinite", [False, True])

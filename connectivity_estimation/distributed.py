@@ -104,14 +104,15 @@ class SampleKey:
 
     def __post_init__(self) -> None:
         if self.stage not in ("consensus_warmup", "coupled_warmup", "normal"):
-            raise EstimatorStepError("invalid_stamp", "stage", "Unknown estimator stage.")
-        if not isfinite(self.sample_time) or self.sample_time < 0.0:
-            raise EstimatorStepError("invalid_stamp", "sample_time", "Sample time must be finite and nonnegative.")
+            raise ValueError("Unknown estimator stage.")
+        if (isinstance(self.sample_time, bool) or not isinstance(self.sample_time, Real)
+                or not isfinite(self.sample_time) or self.sample_time < 0.0):
+            raise ValueError("Sample time must be finite and nonnegative.")
         if self.stage == "consensus_warmup":
             if self.eigen_index is not None:
-                raise EstimatorStepError("invalid_stamp", "eigen_index", "Consensus warm-up has no eigen index.")
+                raise ValueError("Consensus warm-up has no eigen index.")
         elif self.eigen_index is None or not _is_integer(self.eigen_index) or self.eigen_index < 0:
-            raise EstimatorStepError("invalid_stamp", "eigen_index", "Eigen index must be a nonnegative integer.")
+            raise ValueError("Eigen index must be a nonnegative integer.")
 
 
 @dataclass(frozen=True)
@@ -120,8 +121,10 @@ class PIIteration:
     consensus_index: int
 
     def __post_init__(self) -> None:
+        if not isinstance(self.sample, SampleKey):
+            raise ValueError("PI iteration must refer to a SampleKey.")
         if not _is_integer(self.consensus_index) or self.consensus_index < 0:
-            raise EstimatorStepError("invalid_stamp", "consensus_index", "PI index must be a nonnegative integer.")
+            raise ValueError("PI index must be a nonnegative integer.")
 
 
 @dataclass(frozen=True)
@@ -302,7 +305,7 @@ def consensus_candidate(
     expected: PIIteration,
     params: PIParameters,
 ) -> ConsensusStates:
-    """Stage three PI updates using unit weights on the supplied physical links."""
+    """Stage three PI updates on links already validated by the scheduler."""
     pairs = _match_messages(geometry, messages, expected, lambda message: message.iteration)
     return ConsensusStates(
         a=pi_candidate(consensus.a, reference=references.a, params=params,
@@ -398,6 +401,8 @@ def eigenvector_rhs(
 ) -> float:
     """Evaluate the Malli Eq. (5) expansion using the block-end PI outputs."""
     s = _finite(s, "s")
+    if _finite(references.c, "r_c") != s:
+        raise ValueError("The held reference r_c must equal the committed eigenvector state.")
     action = _finite(references.laplacian_action, "weighted Laplacian action")
     rayleigh = estimate_eigenvalue(block_end, b_min=params.b_min)
     b = float(block_end.b)  # Validated before either ratio by estimate_eigenvalue.

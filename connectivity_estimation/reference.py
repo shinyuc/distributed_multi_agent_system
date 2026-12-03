@@ -21,7 +21,8 @@ from connectivity_estimation.geometry import (
 )
 
 FloatArray = NDArray[np.float64]
-SpectralCase = Literal["simple", "near_repeated", "repeated", "disconnected", "reference_failed"]
+UpperGapCase = Literal["simple", "near_repeated", "repeated"]
+SpectralCase = Literal["simple", "near_repeated", "repeated", "near_disconnected", "disconnected", "reference_failed"]
 
 
 @dataclass(frozen=True)
@@ -34,10 +35,8 @@ class ReferenceTolerances:
         values = (self.abs_multiplicity, self.rel_multiplicity, self.rel_near)
         if any(not isfinite(value) or value < 0.0 for value in values):
             raise ValueError("Spectral tolerance parameters must be finite and nonnegative.")
-        if self.abs_multiplicity == self.rel_multiplicity == 0.0:
-            raise ValueError("The multiplicity tolerance must be positive.")
-        if self.rel_near <= self.rel_multiplicity:
-            raise ValueError("The relative near tolerance must exceed the relative multiplicity tolerance.")
+        if not 0.0 < self.abs_multiplicity + self.rel_multiplicity < self.rel_near:
+            raise ValueError("Spectral tolerances must satisfy 0 < abs_multiplicity + rel_multiplicity < rel_near.")
 
 
 @dataclass(frozen=True)
@@ -58,6 +57,9 @@ class ReferenceResult:
     near_tol: float | None
     weighted_edges: tuple[tuple[AgentId, AgentId], ...]
     failure_detail: str | None = None
+    lower_spectral_gap: float | None = None
+    lower_gap_sensitive: bool | None = None
+    upper_gap_case: UpperGapCase | None = None
 
 
 def _ordered_positions(positions: PositionMap) -> tuple[tuple[AgentId, ...], tuple[Vector2, ...]]:
@@ -197,32 +199,40 @@ def connectivity_reference(
         )
 
     lambda_2 = float(eigenvalues[1])
+    lower_gap = lambda_2 - float(eigenvalues[0])
     lambda_max = float(eigenvalues[-1])
     spectral_gap = float(eigenvalues[2]) - lambda_2 if len(agent_ids) >= 3 else None
     spectral_case: SpectralCase = "disconnected"
     multiplicity_tol = near_tol = None
+    lower_gap_sensitive = None
+    upper_gap_case: UpperGapCase | None = None
     fiedler = gradient = basis = None
     failure_detail = None
 
     if weighted_connected:
-        spectral_case = "simple"
+        scale = max(1.0, lambda_max)
+        multiplicity_tol = tolerances.abs_multiplicity + tolerances.rel_multiplicity * scale
+        near_tol = tolerances.rel_near * scale
+        if not isfinite(near_tol):
+            return _failed_reference(
+                agent_ids, "Effective spectral tolerance overflowed.",
+                weighted_connected=weighted_connected, weighted_edges=weighted_edges,
+            )
+        lower_gap_sensitive = multiplicity_tol < lower_gap <= near_tol
         if spectral_gap is not None:
-            scale = max(1.0, lambda_max)
-            multiplicity_tol = tolerances.abs_multiplicity + tolerances.rel_multiplicity * scale
-            near_tol = tolerances.rel_near * scale
-            if not (0.0 < multiplicity_tol < near_tol and isfinite(near_tol)):
-                raise ValueError("Effective spectral tolerances must satisfy 0 < multiplicity_tol < near_tol < inf.")
             if spectral_gap <= multiplicity_tol:
-                spectral_case = "repeated"
+                upper_gap_case = "repeated"
             elif spectral_gap <= near_tol:
-                spectral_case = "near_repeated"
+                upper_gap_case = "near_repeated"
+            else:
+                upper_gap_case = "simple"
+        spectral_case = "near_disconnected" if lower_gap <= multiplicity_tol else upper_gap_case or "simple"
 
         if spectral_case == "repeated":
-            assert multiplicity_tol is not None
             cluster = eigenvalues[1:] - lambda_2 <= multiplicity_tol
             basis = eigenvectors[:, 1:][:, cluster]
             basis.setflags(write=False)
-        else:
+        elif spectral_case in ("simple", "near_repeated"):
             fiedler = eigenvectors[:, 1].copy()
             first_significant = next((value for value in fiedler if abs(value) > 1e-12), 1.0)
             if first_significant < 0.0:
@@ -251,4 +261,7 @@ def connectivity_reference(
         near_tol=near_tol,
         weighted_edges=weighted_edges,
         failure_detail=failure_detail,
+        lower_spectral_gap=lower_gap,
+        lower_gap_sensitive=lower_gap_sensitive,
+        upper_gap_case=upper_gap_case,
     )

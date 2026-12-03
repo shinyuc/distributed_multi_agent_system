@@ -154,10 +154,16 @@ def test_hand_calculated_rhs_and_euler_candidate_with_default_kappa():
     params = EstimatorParameters(GRAPH, n_agents=5)
     # Only ell is read from the held references. All other terms use the
     # distinct block-end outputs, giving -3 + 4.8 + 20 + 3.84 - 12.
-    refs = ReferenceSignals(0.3, 90.0, 22.0, -7.0)
+    refs = ReferenceSignals(0.3, 90.0, 22.0, 1.2)
     derivative = eigenvector_rhs(1.2, references=refs, block_end=LocalAverages(0.5, 1.25, -0.2), params=params)
     assert derivative == pytest.approx(13.64, rel=0, abs=DYNAMICS_ATOL)
     assert euler_candidate(1.2, derivative, delta_e=0.004) == pytest.approx(1.25456, rel=0, abs=GEOMETRY_ATOL)
+
+
+def test_eigenvector_rhs_rejects_inconsistent_held_reference():
+    with pytest.raises(ValueError, match="held reference"):
+        eigenvector_rhs(1.2, references=ReferenceSignals(0.3, 90.0, 22.0, 1.20001),
+                        block_end=LocalAverages(0.5, 1.25, -0.2), params=EstimatorParameters(GRAPH, 5))
 
 
 def test_two_agent_eigenpair_outputs_and_gradient_scale():
@@ -273,20 +279,20 @@ def test_invalid_neighbor_geometry_is_rejected(displacement):
 
 @pytest.mark.parametrize(("stage", "eigen_index", "time"), [
     ("normal", None, 0.0), ("normal", True, 0.0), ("consensus_warmup", 0, 0.0),
-    ("normal", 1, float("nan")), ("normal", 1, -1.0), ("unknown", 1, 0.0),
+    ("normal", 1, float("nan")), ("normal", 1, -1.0), ("unknown", 1, 0.0), ("normal", 1, None),
 ])
 def test_invalid_sample_stamps_are_rejected(stage, eigen_index, time):
-    with pytest.raises(EstimatorStepError) as error:
+    with pytest.raises(ValueError):
         SampleKey(stage, eigen_index, time)
-    assert error.value.code == "invalid_stamp"
 
 
 def test_consensus_warmup_stamp_has_pi_index_only():
     sample = SampleKey("consensus_warmup", None, 0.0)
     assert PIIteration(sample, 0).consensus_index == 0
-    with pytest.raises(EstimatorStepError) as error:
+    with pytest.raises(ValueError, match="PI index"):
         PIIteration(sample, -1)
-    assert error.value.code == "invalid_stamp"
+    with pytest.raises(ValueError, match="SampleKey"):
+        PIIteration(None, 0)
 
 
 def test_failed_consensus_candidate_retains_all_three_old_histories():
