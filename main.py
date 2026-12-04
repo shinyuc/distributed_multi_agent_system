@@ -8,6 +8,7 @@ import random
 import shutil
 import subprocess
 import sys
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -16,6 +17,8 @@ import matplotlib.pyplot as plt
 from config import load_config
 from controller.controller_factory import build_controller
 from controller.local_qp import local_qp_solver_metadata
+from diagnostics.robust_provenance import run_provenance
+from diagnostics.robust_stream import VERSION, RobustTraceWriter
 from models.agent import AgentState
 from models.environment import CircularObstacle, Environment, TargetRegion
 from simulation.reporting import build_run_report, interval_note, short_status
@@ -281,6 +284,7 @@ def _write_run_meta(out_dir: Path, meta: dict) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default="configs/default.yaml")
+    parser.add_argument("--estimator-seed", type=int, help="override only the robust estimator seed")
     parser.add_argument(
         "--output-root", default="outputs",
         help="parent directory; each run gets a new <timestamp>_<config>_p<pid>_<rand> directory inside it",
@@ -320,6 +324,12 @@ def main() -> None:
     print(f"outputs: {out_dir}")
 
     cfg = load_config(args.config)
+    if args.estimator_seed is not None:
+        if not cfg.controller.robust_connectivity.enabled or args.estimator_seed < 0:
+            parser.error("--estimator-seed requires robust mode and a nonnegative integer")
+        cfg.controller.robust_connectivity = replace(
+            cfg.controller.robust_connectivity, estimator_seed=args.estimator_seed,
+        )
     if cfg.agents.initialization_log_path:
         shutil.copy2(cfg.agents.initialization_log_path, out_dir / "initial_conditions.json")
     # ######## check
@@ -359,9 +369,17 @@ def main() -> None:
         fast_d_0=cfg.controller.safety_distance,
         fast_eta=cfg.fast_dynamics.eta,
         fast_epsilon_c=cfg.fast_dynamics.epsilon_c,
+        estimator_seed=cfg.simulation.seed,
     )
 
-    result = simulator.run()
+    if cfg.controller.robust_connectivity.enabled:
+        provenance = run_provenance(cfg, args.config, root=Path(__file__).resolve().parent)
+        run_meta.update(robust_trace_format_version=VERSION, robust_provenance=provenance)
+        _write_run_meta(out_dir, run_meta)
+        with RobustTraceWriter(out_dir / "robust_connectivity.jsonl") as trace:
+            result = simulator.run(robust_trace=trace, provenance=provenance)
+    else:
+        result = simulator.run()
     report = build_run_report(
         result,
         dt=cfg.simulation.dt,

@@ -68,6 +68,8 @@ class LocalQPData:
     robust_u_max: float | None = None
     robust_rows: dict[int, UnscaledConnectivityRow] = field(default_factory=dict)
     connectivity: LocalConnectivityDiagnostics | None = None
+    disabled_rows: tuple[int, ...] = ()
+    optimization_u_max: float | None = None
 
 
 @dataclass
@@ -182,10 +184,14 @@ def solve_local_qp_detailed(qp_data: LocalQPData) -> LocalQPSolveResult:
     result = _solve_local_qp_osqp(qp_data)
     if qp_data.robust_u_max is None:
         return result
-    if not result.success or result.status not in ELIGIBLE_STATUSES:
+    if not result.success or result.status != "optimal":
+        reason = (
+            f"Robust mode requires optimal status, received {result.status}."
+            if result.success else result.reason
+        )
         return replace(
-            result, success=False,
-            robust_acceptance=RobustQPAcceptance((f"Rejected solver result: {result.reason}",)),
+            result, success=False, reason=reason,
+            robust_acceptance=RobustQPAcceptance((f"Rejected solver result: {reason}",)),
         )
     try:
         acceptance = verify_robust_qp_candidate(
@@ -625,10 +631,11 @@ def build_local_qp_data(
     if n_agents <= 0:
         raise ValueError(f"n_agents must be > 0, got {n_agents}.")
     robust_mode = robust_connectivity is not None and robust_connectivity.enabled
+    box = u_max
     if robust_mode:
         robust_connectivity.validate_coupling(alpha_connectivity, alpha_clf, debug_disable_clf_coupling)
-        if not math.isfinite(u_max) or u_max < 0:
-            raise ValueError("Robust mode requires a finite nonnegative actuator limit.")
+        box = robust_connectivity.optimization_box(u_max)
+    debug_step = None if robust_mode and not robust_connectivity.debug_output else step_idx
     if not robust_mode and enable_connectivity_constraint and lambda_2 is None:
         raise ValueError("Runtime lambda_2 is required when connectivity constraint is enabled.")
     if not robust_mode and enable_connectivity_constraint and v2 is None:
@@ -643,9 +650,15 @@ def build_local_qp_data(
     A_raw: list[list[float]] = []
     b_raw: list[float] = []
     robust_rows: dict[int, UnscaledConnectivityRow] = {}
+    disabled_rows = []
     connectivity = None
 
     for j, z_edge in state.z_pair.items():
+        if robust_mode and j not in all_agent_states:
+            # Outside the physical neighborhood the existing h_ij-gated row is identically zero.
+            disabled_rows.append(len(A))
+            _append_row(A, b, row_labels, (0.0, 0.0), 0.0, f"pairwise(i={i},j={j})", A_raw, b_raw)
+            continue
         if j not in all_agent_states:
             raise KeyError(f"Missing agent state for j={j}.")
         if j not in all_fast_states:
@@ -653,6 +666,8 @@ def build_local_qp_data(
         if i not in all_fast_states[j].z_pair:
             raise KeyError(f"Missing mirrored z-pair entry for edge (j={j}, i={i}).")
         x_j = all_agent_states[j].position
+        if robust_mode and h_ij(x_i, x_j, d_c) == 0:
+            disabled_rows.append(len(A))
         z_j_ij_live = all_fast_states[j].z_pair[i].self_component
         # if step_idx == 4:
         #     print("check")
@@ -668,7 +683,7 @@ def build_local_qp_data(
             d_c=d_c,
             y_i_ij=state.y_pair[j].self_component,
             y_j_ij=all_fast_states[j].y_pair[i].self_component,
-            step_idx=step_idx,
+            step_idx=debug_step,
             w_i=state.w,
         )
         _append_row(A, b, row_labels, a_row, b_val, label, A_raw, b_raw)
@@ -699,7 +714,7 @@ def build_local_qp_data(
         connectivity = LocalConnectivityDiagnostics(
             rows.estimate, connectivity_allocation.epoch, mismatch,
             connectivity_block_feasibility(rows.estimate.gradient, rows.error_radii, limits, -intended_rhs),
-            connectivity_block_feasibility(rows.estimate.gradient, rows.error_radii, limits, -reserved_rhs),
+            connectivity_block_feasibility(rows.estimate.gradient, rows.error_radii, (box, box), -reserved_rhs),
         )
         for index, normal in enumerate(rows.normals):
             row_index = len(A)
@@ -732,16 +747,19 @@ def build_local_qp_data(
         sigma=sigma,
         epsilon=epsilon,
         alpha_clf=alpha_clf,
-        step_idx=step_idx,
+        step_idx=debug_step,
         debug_disable_coupling=debug_disable_clf_coupling,
         clf_coupling=clf_coupling,
     )
+    if robust_mode and clf_coupling == "gated" and label.endswith(",inactive)"):
+        disabled_rows.append(len(A))
     _append_row(A, b, row_labels, a_row, b_val, label, A_raw, b_raw)
 
-    for a_row, b_val, label in build_actuator_box_rows(u_max=u_max):
+    for a_row, b_val, label in build_actuator_box_rows(u_max=box):
         _append_row(A, b, row_labels, a_row, b_val, label, A_raw, b_raw)
 
     return LocalQPData(
         P=P, q=q, A=A, b=b, row_labels=row_labels, A_raw=A_raw, b_raw=b_raw,
         robust_u_max=u_max if robust_mode else None, robust_rows=robust_rows, connectivity=connectivity,
+        disabled_rows=tuple(disabled_rows), optimization_u_max=box if robust_mode else None,
     )

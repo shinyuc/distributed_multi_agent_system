@@ -276,12 +276,12 @@ class _TrajectoryFailure(RuntimeError):
 class _Execution:
     """Own the committed snapshots and the context of the current attempt."""
 
-    def __init__(self, settings: RunSettings, positions_at: PositionsAt, clock: _Clock) -> None:
+    def __init__(self, settings: RunSettings, clock: _Clock) -> None:
         self.settings = settings
-        self.positions_at = positions_at
         self.clock = clock
         self.states: dict[AgentId, AgentEstimatorState] = {}
         self.records: list[SampleRecord] = []
+        self.record_sink: Callable[[SampleRecord], None] | None = None
         self.positions: PositionMap | None = None
         self.edges: tuple[_Edge, ...] | None = None
         self.k: int | None = None
@@ -301,11 +301,14 @@ class _Execution:
             str(error), error.value if isinstance(error, EstimatorStepError) else None,
         )
 
-    def _read_positions(self, motion_tick: int) -> PositionMap:
+    def _read_positions(self, positions_at: PositionsAt, motion_tick: int) -> PositionMap:
         try:
-            positions = self.positions_at(self.clock.time(motion_tick))
+            positions = positions_at(self.clock.time(motion_tick))
         except OSError as exc:
             raise _TrajectoryFailure("trajectory_error", str(exc)) from exc
+        return self._validate_positions(positions)
+
+    def _validate_positions(self, positions: PositionMap) -> PositionMap:
         snapshot = _position_snapshot(positions)
         if len(snapshot) != self.settings.estimator.n_agents or (self.states and snapshot.keys() != self.states.keys()):
             raise _TrajectoryFailure("population_changed", "The trajectory must provide the configured, fixed agent IDs.")
@@ -347,20 +350,27 @@ class _Execution:
             stage = "consensus_warmup" if key.stage == "consensus_warmup" else "primary"
             stamp = OutputStamp(key, tick, self.clock.time(tick), stage)
             rows = tuple(AgentSampleRecord(i, state.s, refs.get(i), None, None) for i, state in self.states.items())
-            self.records.append(SampleRecord(
+            self._emit(SampleRecord(
                 stamp, positions, self.edges, rows, MappingProxyType(neighborhoods), self._describe_failure(error),
             ))
             raise
         return samples, refs
 
-    def _record(self, key: SampleKey, tick: int, stage: OutputStage, rows: list[AgentSampleRecord]) -> None:
+    def _emit(self, record: SampleRecord) -> SampleRecord:
+        if self.record_sink is None:
+            self.records.append(record)
+        else:
+            self.record_sink(record)
+        return record
+
+    def _record(self, key: SampleKey, tick: int, stage: OutputStage, rows: list[AgentSampleRecord]) -> SampleRecord:
         stamp = OutputStamp(key, tick, self.clock.time(tick), stage)
-        self.records.append(SampleRecord(stamp, self.positions, self.edges, tuple(rows)))
+        return self._emit(SampleRecord(stamp, self.positions, self.edges, tuple(rows)))
 
     def _outputs(
         self, key: SampleKey, tick: int,
         samples: Mapping[AgentId, LocalSample], refs: Mapping[AgentId, ReferenceSignals],
-    ) -> None:
+    ) -> SampleRecord:
         self._attempt("primary_output", key, tick)
         stage_a = key.stage == "consensus_warmup"
         rows: list[AgentSampleRecord] = []
@@ -380,7 +390,8 @@ class _Execution:
                         raise EstimatorStepError(issue.code, "b_hat", issue.detail, value=averages.b)
                     raise EstimatorStepError(issue.code, issue.quantity, issue.detail)
         finally:
-            self._record(key, tick, "consensus_warmup" if stage_a else "primary", rows)
+            record = self._record(key, tick, "consensus_warmup" if stage_a else "primary", rows)
+        return record
 
     def _pi_step(
         self, key: SampleKey, tick: int,
@@ -431,17 +442,12 @@ class _Execution:
         self.states = candidates
         self.n = n + 1
 
-    def advance(self) -> None:
-        schedule = self.clock.schedule
-        k_a = schedule.consensus_warmup_iterations
-        k_b = schedule.coupled_warmup_intervals
-        m = schedule.consensus_per_interval
-        stage_a = SampleKey("consensus_warmup", None, 0.0)
-        self._attempt("trajectory_sample", stage_a if k_a else self.clock.sample(0)[0], 0)
-        initial_positions = self._read_positions(0)
+    def _warm_up(self, initial_positions: PositionMap) -> None:
         self.operation = "initialization"
         self._initialize(initial_positions)
-
+        schedule = self.clock.schedule
+        k_a = schedule.consensus_warmup_iterations
+        stage_a = SampleKey("consensus_warmup", None, 0.0)
         if k_a:
             samples, refs = self._prepare_sample(initial_positions, stage_a, 0)
             for tick in range(k_a):
@@ -452,26 +458,148 @@ class _Execution:
                 self._pi_step(key, tick, samples, refs)
 
         self.n = 0
+        for n in range(schedule.coupled_warmup_intervals):
+            key, tick = self.clock.sample(n)
+            samples, refs = self._prepare_sample(initial_positions, key, tick)
+            self._outputs(key, tick, samples, refs)
+            self._finish_interval(key, tick, n, samples, refs)
+
+    def _finish_interval(self, key, tick, n, samples, refs) -> None:
+        m = self.clock.schedule.consensus_per_interval
+        for offset in range(m):
+            self._pi_step(key, tick + offset, samples, refs)
+        self._euler_step(key, tick + m, n, refs)
+
+    def _initial_attempt(self) -> None:
+        stage_a = SampleKey("consensus_warmup", None, 0.0)
+        self._attempt("trajectory_sample", stage_a if self.clock.schedule.consensus_warmup_iterations
+                      else self.clock.sample(0)[0], 0)
+
+    def advance(self, positions_at: PositionsAt) -> None:
+        self._initial_attempt()
+        initial_positions = self._read_positions(positions_at, 0)
+        self._warm_up(initial_positions)
+        k_b = self.clock.schedule.coupled_warmup_intervals
+        m = self.clock.schedule.consensus_per_interval
         last = k_b + int(self.settings.schedule.normal_intervals)
-        for n in range(last + 1):
+        for n in range(k_b, last + 1):
             key, tick = self.clock.sample(n)
             self._attempt("trajectory_sample", key, tick)
             # The initial sample is also the prescribed trajectory at motion time zero.
-            positions = initial_positions if n <= k_b else self._read_positions((n - k_b) * m)
+            positions = initial_positions if n == k_b else self._read_positions(positions_at, (n - k_b) * m)
             samples, refs = self._prepare_sample(positions, key, tick)
             self._outputs(key, tick, samples, refs)
             if n == last:
                 break
-            for offset in range(m):
-                self._pi_step(key, tick + offset, samples, refs)
-            self._euler_step(key, tick + m, n, refs)
+            self._finish_interval(key, tick, n, samples, refs)
 
-    def result(self, error: EstimatorStepError | _TrajectoryFailure | None = None) -> EstimatorRun:
-        failure = self._describe_failure(error) if error is not None else None
+    def result(self, failure: RunFailure | None = None) -> EstimatorRun:
         return EstimatorRun(
             "completed" if failure is None else "failed", self.settings, self.clock.schedule,
             tuple(self.states), tuple(self.records), MappingProxyType(self.states.copy()), self.k, self.n, failure,
         )
+
+
+class EstimatorRuntimeError(RuntimeError):
+    def __init__(self, failure: RunFailure) -> None:
+        self.failure = failure
+        super().__init__(failure.detail)
+
+
+class IncrementalEstimator:
+    """Advance only due events, using positions supplied at the current plant tick."""
+
+    def __init__(self, settings: RunSettings) -> None:
+        if not _integer(settings.seed) or settings.seed < 0:
+            raise ValueError("seed must be a nonnegative integer.")
+        self._clock = _Clock.from_parameters(settings.schedule)
+        self._execution = _Execution(settings, self._clock)
+        m = self._clock.schedule.consensus_per_interval
+        self.eigen_period = m * self._clock.period
+        self.motion_start_tick = (
+            self._clock.schedule.consensus_warmup_iterations
+            + self._clock.schedule.coupled_warmup_intervals * m
+        )
+        self.failure: RunFailure | None = None
+        self._initialization_attempted = False
+        self._last_time: Fraction | None = None
+        self._primary: SampleRecord | None = None
+        self._held: tuple[dict[AgentId, LocalSample], dict[AgentId, ReferenceSignals]] | None = None
+
+    @property
+    def coupled_warmup_intervals(self) -> int:
+        return self._clock.schedule.coupled_warmup_intervals
+
+    @property
+    def schedule(self) -> ResolvedSchedule:
+        return self._clock.schedule
+
+    @property
+    def settings(self) -> RunSettings:
+        return self._execution.settings
+
+    @property
+    def committed_indices(self) -> tuple[int | None, int | None]:
+        return self._execution.k, self._execution.n
+
+    def set_record_sink(self, sink: Callable[[SampleRecord], None]) -> None:
+        """Select streaming before initialization instead of retaining records."""
+        if self._initialization_attempted:
+            raise ValueError("Set the estimator record sink before initialization.")
+        self._execution.record_sink = sink
+
+    def _fail(self, error: EstimatorStepError | _TrajectoryFailure) -> EstimatorRuntimeError:
+        self.failure = self._execution._describe_failure(error)
+        return EstimatorRuntimeError(self.failure)
+
+    def initialize(self, positions: PositionMap) -> None:
+        execution = self._execution
+        if self._initialization_attempted:
+            raise ValueError("Incremental estimator can be initialized only once.")
+        self._initialization_attempted = True
+        execution._initial_attempt()
+        try:
+            execution._warm_up(execution._validate_positions(positions))
+        except (EstimatorStepError, _TrajectoryFailure) as error:
+            raise self._fail(error) from error
+
+    def advance_at(self, motion_time: Fraction, positions: PositionMap) -> SampleRecord:
+        """Commit PI/Euler events due at this time before releasing a fresh primary."""
+        execution = self._execution
+        n, k = execution.n, execution.k
+        if n is None or k is None or self.failure is not None:
+            raise ValueError("Incremental execution requires a successful initialization.")
+        if self._last_time is not None and motion_time <= self._last_time:
+            raise ValueError("Motion ticks must be strictly increasing.")
+        key, tick = self._clock.sample(n)
+        m = self._clock.schedule.consensus_per_interval
+        sample_time = (tick - self.motion_start_tick) * self._clock.period
+        if ((self._held is None and motion_time != sample_time)
+                or motion_time > sample_time + self.eigen_period):
+            raise ValueError("An estimator geometry sampling boundary was missed.")
+        try:
+            if self._held is not None:
+                samples, refs = self._held
+                due = self.motion_start_tick + motion_time // self._clock.period
+                for iteration in range(k, due):
+                    execution._pi_step(key, iteration, samples, refs)
+                if due == tick + m:
+                    execution._euler_step(key, due, n, refs)
+                    self._held = None
+                    key, tick = self._clock.sample(n + 1)
+            if self._held is None:
+                execution._attempt("trajectory_sample", key, tick)
+                current = execution._validate_positions(positions)
+                self._held = execution._prepare_sample(current, key, tick)
+                self._primary = execution._outputs(key, tick, *self._held)
+        except (EstimatorStepError, _TrajectoryFailure) as error:
+            raise self._fail(error) from error
+        self._last_time = motion_time
+        assert self._primary is not None
+        return self._primary
+
+    def result(self) -> EstimatorRun:
+        return self._execution.result(self.failure)
 
 
 def run_estimator(*, positions_at: PositionsAt, settings: RunSettings) -> EstimatorRun:
@@ -480,11 +608,11 @@ def run_estimator(*, positions_at: PositionsAt, settings: RunSettings) -> Estima
         raise ValueError("positions_at must be callable.")
     if not _integer(settings.seed) or settings.seed < 0:
         raise ValueError("seed must be a nonnegative integer.")
-    execution = _Execution(settings, positions_at, _Clock.from_parameters(settings.schedule))
+    execution = _Execution(settings, _Clock.from_parameters(settings.schedule))
     try:
-        execution.advance()
+        execution.advance(positions_at)
     except (EstimatorStepError, _TrajectoryFailure) as error:
-        return execution.result(error)
+        return execution.result(execution._describe_failure(error))
     return execution.result()
 
 

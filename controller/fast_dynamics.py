@@ -441,6 +441,8 @@ def update_w(
     pair_sum_x = 0.0
     pair_sum_y = 0.0
     for j, y_edge in state.y_pair.items():
+        if extra.get("neighbor_local") and j not in all_agent_states:
+            continue  # Zero h_ij gives no pairwise contribution to w.
         if j not in all_agent_states:
             raise KeyError(f"Missing agent state for j={j}.")
         x_j = all_agent_states[j].position
@@ -698,6 +700,13 @@ def update_z_pair(
         and isinstance(d_0, (int, float))
     )
     for j, z_edge in state.z_pair.items():
+        if extra.get("neighbor_local") and j not in all_agent_states:
+            # The disconnected edge keeps its local regularization and no dual coupling.
+            z_old = z_edge.self_component
+            updated[j] = EdgeMismatchState(
+                z_old + (dt / tau) * (-xi * z_old), z_edge.neighbor_component
+            )
+            continue
         if j not in all_agent_states:
             raise KeyError(f"Missing agent state for j={j}.")
         if j not in all_fast_states:
@@ -970,6 +979,10 @@ def update_y_components(
 
     updated_y_pair: dict[int, EdgeDualState] = {}
     for j, y_edge in state.y_pair.items():
+        if extra.get("neighbor_local") and j not in all_agent_states:
+            # Zero residual holds the local edge multipliers until the link returns.
+            updated_y_pair[j] = EdgeDualState(y_edge.self_component, y_edge.neighbor_component)
+            continue
         if j not in all_agent_states:
             raise KeyError(f"Missing agent state for j={j}.")
         if j not in state.z_pair:
@@ -1184,6 +1197,10 @@ def update_fast_state(
             robust_step = step_robust_connectivity(
                 rows, connectivity_allocation, state, dt=kwargs["dt"], tau=kwargs["tau"], xi=kwargs["xi"],
             )
+        kwargs["neighbor_local"] = True
+        kwargs["u_max"] = robust_connectivity.optimization_box(kwargs["u_max"])
+        if not robust_connectivity.debug_output:
+            kwargs["step_idx"] = None  # Component indices are used only for debug messages.
     w_new = update_w(
         state=state, connectivity_primal_term=None if robust_step is None else robust_step.primal_term, **kwargs
     )

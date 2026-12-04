@@ -4,17 +4,25 @@ from __future__ import annotations
 
 import copy
 import traceback
-from dataclasses import dataclass, field
-from math import sqrt
+from dataclasses import asdict, dataclass, field, replace
+from math import isfinite, sqrt
 from typing import Any
 
 from controller.base_controller import Controller
 from controller.centralized_controller import CentralizedQPInfeasibleError
-from controller.distributed_controller import LocalQPInfeasibleError
+from controller.distributed_controller import DistributedController, LocalQPInfeasibleError
 from controller.fast_dynamics import alpha_ij_connectivity, connectivity_sigma, update_fast_state
+from controller.robust_connectivity import aggregate_connectivity_multiplier
+from connectivity_estimation.geometry import GraphParameters
+from connectivity_estimation.scheduler import EstimatorRuntimeError
+from diagnostics.robust_stream import RobustTraceWriter
 from models.agent import AgentState, Vector2
 from models.environment import Environment
 from models.fast_state import FastState, init_fast_state_complete_graph
+from simulation.robust_runtime import (
+    RobustRunDiagnostics, RobustRuntime, allocation_batch, local_views,
+    neighborhood_weights, validate_allocations,
+)
 import numpy as np
 
 
@@ -78,6 +86,7 @@ class SimulationResult:
     qp_failure_diagnostics: dict[int, dict[str, object]] = field(default_factory=dict)
     unapplied_controls: dict[int, Vector2] = field(default_factory=dict)
     termination_exception: dict[str, str] | None = None
+    robust_diagnostics: RobustRunDiagnostics | None = None
 
     @property
     def horizon_completed(self) -> bool:
@@ -106,6 +115,7 @@ class Simulator:
         fast_epsilon_c: float = 0.5,
         fast_lambda_2: float = 0.0,
         fast_v2: list[float] | None = None,
+        estimator_seed: int = 0,
     ):
         if dt <= 0:
             raise ValueError(f"dt must be > 0, got {dt}.")
@@ -168,6 +178,25 @@ class Simulator:
         self.fast_v2_map: dict[int, float] | None = None
         if fast_v2 is not None:
             self.fast_v2_map = {agent.agent_id: float(fast_v2[agent.agent_id]) for agent in env.agents}
+        self._robust_runtime: RobustRuntime | None = None
+        self._robust_has_run = False
+        config = getattr(controller, "config", None)
+        settings = getattr(config, "robust_connectivity", None)
+        if settings is not None and settings.enabled:
+            if not isinstance(controller, DistributedController):
+                raise ValueError("Robust simulation requires the distributed controller.")
+            if any(
+                self.fast_states[a.agent_id] != init_fast_state_complete_graph(
+                    a.agent_id, len(self.agents), len(env.obstacles)
+                )
+                for a in self.agents
+            ):
+                raise ValueError("Robust simulation starts from zero fast states. Legacy warm starts are unsupported.")
+            self._robust_runtime = RobustRuntime(
+                settings, connectivity=config.enable_connectivity_constraint, dt=dt, steps=steps,
+                n_agents=len(self.agents), graph=GraphParameters(fast_d_c, fast_epsilon_c),
+                seed=estimator_seed, eta=fast_eta,
+            )
 
     def initialize_fast_states(self) -> dict[int, FastState]:
         """Initialize one FastState per agent using a complete graph."""
@@ -493,8 +522,240 @@ class Simulator:
                             f"weighted_term={term.get('weighted_term')}"
                         )
 
-    def run(self) -> SimulationResult:
+    def _run_robust(self, runtime: RobustRuntime) -> SimulationResult:
+        """Stage complete network ticks, leaving estimator commits independent."""
+        assert isinstance(self.controller, DistributedController)
+        config = self.controller.config
+        trajectories = [self.env.agent_positions()]
+        control_history = self._init_control_history()
+        fast_history = self._init_fast_history()
+        self._record_fast_history_snapshot(fast_history)
+        first_entry = {a.agent_id: None for a in self.agents}
+        self._update_first_target_entry(first_entry, step_idx=0)
+        stage = "estimator_warmup"
+        tick = 0
+        substep = None
+        agent_id = None
+        failure = None
+        termination_exception = None
+        controls: dict[int, Vector2] = {}
+        qp_failures: dict[int, dict[str, object]] = {}
+        record = None
+        committed = False
+        reason = "completed"
+        common = dict(
+            d_c=self.fast_d_c, gamma_1=self.fast_gamma_1, d_0=self.fast_d_0,
+            target_center=self.fast_target_center, sigma=self.fast_sigma, epsilon=self.fast_epsilon,
+            eta=self.fast_eta, epsilon_c=self.fast_epsilon_c, n_agents=len(self.agents),
+        )
+        try:
+            runtime.initialize({a.agent_id: a.position for a in self.agents})
+            for tick in range(self.steps):
+                agent_id = substep = None
+                controls = {}
+                record = {
+                    "tick": tick, "time_start": float(tick * runtime.plant_period),
+                    "time_end": float((tick + 1) * runtime.plant_period), "committed": False,
+                    "positions": {a.agent_id: a.position for a in self.agents}, "qp": {},
+                }
+                committed = False
+                stage = "estimator_packet"
+                estimates = runtime.estimates_for_tick(tick, record["positions"], record)
+                stage = "allocation"
+                weights = neighborhood_weights(record["positions"], runtime.graph)
+                agents = self._agent_state_map()
+                staged = copy.deepcopy(self.fast_states)
+                record["connectivity_before"] = {
+                    i: {"z_c": state.z_c, "multipliers": state.y_c_signs,
+                        "aggregate": aggregate_connectivity_multiplier(state.y_c_signs)}
+                    for i, state in staged.items()
+                }
+                allocations = {}
+                if config.enable_connectivity_constraint:
+                    epoch = (tick, 0)
+                    allocations = allocation_batch(staged, weights, epoch)
+                    mismatch, net, roundoff = validate_allocations(allocations, staged, weights, epoch)
+                    record["allocation"] = {
+                        "epoch": epoch, "weights": weights, "mismatch": mismatch,
+                        "net": net, "roundoff": roundoff,
+                    }
+                stage = "local_qp"
+                errors: list[LocalQPInfeasibleError] = []
+                for agent_id in agents:
+                    local_agents, local_states = local_views(agent_id, agents, staged, weights[agent_id])
+                    local_env = Environment(list(local_agents.values()), self.env.obstacles, self.env.target)
+                    diagnostic: dict[int, dict[str, Any]] = {}
+                    try:
+                        controls[agent_id] = self.controller.compute_control(
+                            local_agents[agent_id], local_env, **common, step_idx=tick,
+                            fast_state=local_states[agent_id], all_fast_states=local_states,
+                            all_agent_states=local_agents, connectivity_estimate=estimates.get(agent_id),
+                            connectivity_allocation=allocations.get(agent_id), robust_step_diagnostics=diagnostic,
+                            retain_robust_debug_records=runtime.writer is None,
+                        )
+                    except LocalQPInfeasibleError as error:
+                        errors.append(error)
+                        qp_failures[agent_id] = error.diagnostics
+                    finally:
+                        if agent_id in diagnostic:
+                            record["qp"][agent_id] = diagnostic[agent_id]
+                if errors:
+                    agent_id = errors[0].agent_id
+                    raise errors[0]
+
+                fast_dt = self.dt / self.fast_substeps
+                for substep in range(self.fast_substeps):
+                    stage = "fast_allocation"
+                    agent_id = None
+                    if config.enable_connectivity_constraint and substep:
+                        epoch = (tick, substep)
+                        allocations = allocation_batch(staged, weights, epoch)
+                        validate_allocations(allocations, staged, weights, epoch)
+                    stage = "fast_update"
+                    candidates = {}
+                    for agent_id in agents:
+                        local_agents, local_states = local_views(agent_id, agents, staged, weights[agent_id])
+                        candidate = update_fast_state(
+                            state=local_states[agent_id], i=agent_id, step_idx=tick,
+                            all_fast_states=local_states, all_agent_states=local_agents,
+                            dt=fast_dt, tau=self.fast_tau, xi=self.fast_xi,
+                            gamma_2=self.fast_gamma_1, gamma_3=config.clf_rate,
+                            alpha_clf=config.alpha_clf, clf_coupling=config.clf_coupling,
+                            x_i=local_agents[agent_id].position, u_i=controls[agent_id],
+                            obstacles=self.env.obstacles, u_max=config.u_max, **common,
+                            robust_connectivity=config.robust_connectivity,
+                            enable_connectivity_constraint=config.enable_connectivity_constraint,
+                            alpha_connectivity=config.alpha_connectivity,
+                            connectivity_estimate=estimates.get(agent_id),
+                            connectivity_allocation=allocations.get(agent_id),
+                        )
+                        self._validate_robust_fast_state(tick, agent_id, candidate)
+                        candidates[agent_id] = candidate
+                    staged = candidates
+
+                stage = "plant_candidate"
+                substep = None
+                plant = {}
+                for agent_id, agent in agents.items():
+                    candidate = replace(agent)
+                    candidate.euler_step(u_k=controls[agent_id], dt=self.dt)
+                    if not all(isfinite(v) for v in (*candidate.position, *candidate.velocity)):
+                        raise NumericalGuardError("Nonfinite plant candidate.")
+                    plant[agent_id] = candidate
+
+                record["connectivity_after"] = {
+                    i: {"z_c": state.z_c, "multipliers": state.y_c_signs,
+                        "aggregate": aggregate_connectivity_multiplier(state.y_c_signs)}
+                    for i, state in staged.items()
+                }
+                # All computations that can reject this network tick have completed.
+                for i, candidate in plant.items():
+                    agents[i].position, agents[i].velocity = candidate.position, candidate.velocity
+                    control_history[i].append(controls[i])
+                self.fast_states = staged
+                record["committed"] = True
+                committed = True
+                record["applied_controls"] = dict(controls)
+                trajectories.append(self.env.agent_positions())
+                stage = "post_commit_diagnostics"
+                self._record_fast_history_snapshot(fast_history)
+                self._update_first_target_entry(first_entry, step_idx=tick + 1)
+                pending, record = record, None
+                runtime.record_tick(pending)
+        except Exception as exc:  # Preserve the accepted prefix and the failed attempt.
+            reason = (
+                "local_qp_failure" if isinstance(exc, LocalQPInfeasibleError) else
+                "numerical_guard" if isinstance(exc, NumericalGuardError) else "exception"
+            )
+            failure = {
+                "tick": tick, "stage": stage, "substep": substep,
+                "agent_id": getattr(exc, "agent_id", agent_id),
+                "code": getattr(exc, "code", reason), "message": str(exc),
+            }
+            if isinstance(exc, EstimatorRuntimeError):
+                failure["estimator"] = asdict(exc.failure)
+                failure["agent_id"] = exc.failure.agent_id
+                failure["code"] = exc.failure.code
+            if record is not None:
+                record["failure"] = failure
+                runtime.record_tick(record)
+            if reason != "local_qp_failure":
+                termination_exception = {
+                    "type": type(exc).__name__, "message": str(exc), "traceback": traceback.format_exc(),
+                    "agents_state_advanced_at_step": str(len(self.agents) if committed else 0),
+                }
+
+        diagnostics = runtime.result()
+        diagnostics.failure = failure
+        if runtime.writer is not None:
+            runtime.writer.finish({
+                "status": "completed" if failure is None else "failed", "termination_reason": reason,
+                "steps_completed": len(trajectories) - 1, "steps_configured": self.steps,
+                "failure": failure, "qp_failure_diagnostics": qp_failures,
+                "termination_exception": termination_exception, **diagnostics.estimator_summary(),
+            })
+        # Binary connectivity is a post-run diagnostic of the accepted plant prefix.
+        binary = [self._evaluate_binary_connectivity(positions) for positions in trajectories]
+        failures = []
+        for i, info in qp_failures.items():
+            status = str(info.get("solver_status"))
+            if status.startswith("solver status="):
+                status = _solver_status_from_reason(status)
+            failures.append({
+                "agent_id": i, "step": tick, "solver_status": status,
+                "solver_reason": str(info.get("solve_reason", status)),
+                "failure_kind": ("solver_inaccurate" if status.endswith("_inaccurate")
+                                 else "solver_reported_infeasible" if status in SOLVER_INFEASIBLE_STATUSES
+                                 else "solver_numerical_failure"),
+            })
+        kinds = {entry["failure_kind"] for entry in failures}
+        return SimulationResult(
+            trajectories=trajectories,
+            min_obstacle_clearance=[self._min_obstacle_clearance(x) for x in trajectories],
+            min_inter_agent_distance=[self._min_inter_agent_distance(x) for x in trajectories],
+            first_target_entry_step=first_entry, control_history=control_history,
+            **{f"fast_{key}": value for key, value in fast_history.items()},
+            lambda2_comm=[pair[0] for pair in binary], lambda2_cons=[pair[1] for pair in binary],
+            stopped_early=failure is not None, infeasible_step=tick if failures else None,
+            infeasible_agent_id=failures[0]["agent_id"] if failures else None,
+            infeasible_agent_ids=list(qp_failures),
+            infeasible_diagnostics=next(iter(qp_failures.values()), None),
+            termination_reason=reason, termination_step=tick if failure is not None else None,
+            steps_configured=self.steps, steps_completed=len(trajectories) - 1,
+            local_qp_failure_kind=next(iter(kinds)) if len(kinds) == 1 else "mixed" if kinds else None,
+            qp_failures=failures, qp_failure_diagnostics=qp_failures,
+            unapplied_controls=controls if failure is not None and not committed else {},
+            termination_exception=termination_exception, robust_diagnostics=diagnostics,
+        )
+
+    def _validate_robust_fast_state(self, tick: int, agent_id: int, state: FastState) -> None:
+        values = (
+            *state.w, state.z_c, state.z_clf, state.y_c, state.y_clf,
+            *state.y_c_signs, *state.y_u, *state.y_obs,
+            *(value for pairs in (state.z_pair, state.y_pair) for edge in pairs.values()
+              for value in (edge.self_component, edge.neighbor_component)),
+        )
+        if not all(isfinite(value) for value in values) or aggregate_connectivity_multiplier(state.y_c_signs) > 1e6:
+            raise NumericalGuardError(f"Invalid robust fast state for agent {agent_id} at tick {tick}.")
+        self._check_fast_state_explosion(tick, agent_id, state)
+
+    def run(
+        self, *, robust_trace: RobustTraceWriter | None = None, provenance: dict[str, Any] | None = None,
+    ) -> SimulationResult:
         """Run the simulation and return trajectories plus metric time-series."""
+
+        if self._robust_runtime is not None:
+            if self._robust_has_run:
+                raise ValueError("A robust simulator instance runs one experiment.")
+            if (self.controller.config.robust_connectivity != self._robust_runtime.settings
+                    or self.controller.config.enable_connectivity_constraint != (self._robust_runtime.estimator is not None)):
+                raise ValueError("Robust estimator settings and connectivity mode must stay fixed after setup.")
+            self._robust_has_run = True
+            if robust_trace is not None:
+                self._robust_runtime.attach_writer(robust_trace, provenance or {})
+            return self._run_robust(self._robust_runtime)
+        if robust_trace is not None:
+            raise ValueError("Robust trace recording requires robust simulator mode.")
 
         trajectories: list[list[Vector2]] = []
         min_obstacle_clearance: list[float | None] = []

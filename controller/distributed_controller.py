@@ -268,9 +268,11 @@ class DistributedController(Controller):
         all_agent_states = kwargs.get("all_agent_states")
         d_c = kwargs.get("d_c")
         step_idx = kwargs.get("step_idx")
-        debug_qp = isinstance(step_idx, int) and step_idx >= 100 and agent.agent_id == 3
+        robust_mode = self.config.robust_connectivity.enabled
+        debug_enabled = not robust_mode or self.config.robust_connectivity.debug_output
+        debug_qp = debug_enabled and isinstance(step_idx, int) and step_idx >= 100 and agent.agent_id == 3
         debug_pair_12 = isinstance(step_idx, int) and step_idx in {207, 208} and agent.agent_id in {1, 2}
-        debug_full_207 = isinstance(step_idx, int) and step_idx == 207 and agent.agent_id in {1, 2}
+        debug_full_207 = debug_enabled and isinstance(step_idx, int) and step_idx == 207 and agent.agent_id in {1, 2}
 
         if (
             not isinstance(fast_state, FastState)
@@ -282,7 +284,6 @@ class DistributedController(Controller):
                 "compute_control requires fast_state/all_fast_states/all_agent_states/d_c."
             )
 
-        robust_mode = self.config.robust_connectivity.enabled
         if self.config.enable_connectivity_constraint and not robust_mode:
             if "lambda_2" not in kwargs or "v2" not in kwargs:
                 raise ValueError(
@@ -325,7 +326,7 @@ class DistributedController(Controller):
         )
         qp_data = build_local_qp_data(**qp_kwargs)
         if (
-            agent.agent_id in {0, 3}
+            debug_enabled and agent.agent_id in {0, 3}
             and isinstance(step_idx, int)
             and step_idx >= 100
         ):
@@ -385,12 +386,19 @@ class DistributedController(Controller):
                 "row_labels": qp_data.row_labels,
                 "A_raw": qp_data.A_raw,
                 "b_raw": qp_data.b_raw,
+                "disabled_rows": qp_data.disabled_rows,
+                "original_u_max": qp_data.robust_u_max,
+                "optimization_u_max": qp_data.optimization_u_max,
                 "connectivity": asdict(qp_data.connectivity) if qp_data.connectivity is not None else None,
                 "acceptance": asdict(solve_result.robust_acceptance)
                 if solve_result.robust_acceptance is not None else None,
             }
-            if self.store_qp_debug_records and isinstance(step_idx, int):
+            if (self.store_qp_debug_records and kwargs.get("retain_robust_debug_records", True)
+                    and isinstance(step_idx, int)):
                 self.qp_debug_records[(step_idx, agent.agent_id)] = diagnostic
+            step_diagnostics = kwargs.get("robust_step_diagnostics")
+            if isinstance(step_diagnostics, dict):
+                step_diagnostics[agent.agent_id] = diagnostic
             if not solve_ok:
                 raise LocalQPInfeasibleError(step_idx=step_idx, agent_id=agent.agent_id, diagnostics=diagnostic)
             return u_star

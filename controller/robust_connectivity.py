@@ -20,6 +20,12 @@ class ConnectivityEstimate:
     agent_id: int
     lambda_2: float
     gradient: Vector2
+    # Populated by the causal router. Standalone QP fixtures may supply the values alone.
+    sample_time: float | None = None
+    available_time: float | None = None
+    estimator_epoch: int | None = None
+    issues: tuple[str, ...] = ()
+    margins: tuple[float, float] | None = None
 
     def __post_init__(self) -> None:
         if len(self.gradient) != 2 or not all(isfinite(x) for x in (*self.gradient, self.lambda_2)):
@@ -121,6 +127,11 @@ def build_robust_connectivity_rows(
 ) -> RobustConnectivityRows:
     if not isinstance(estimate, ConnectivityEstimate) or estimate.agent_id != agent_id:
         raise ValueError(f"Robust connectivity requires a local estimate for agent {agent_id}.")
+    if estimate.issues or (
+        estimate.margins is not None
+        and estimate.margins != (settings.lambda_error_margin, settings.gradient_error_margin)
+    ):
+        raise ValueError(f"Robust estimate validity or margins disagree for agent {agent_id}.")
     if n_agents < 2 or not isfinite(eta) or eta <= 0:
         raise ValueError("Robust connectivity requires at least two agents and finite eta > 0.")
     radius = settings.gradient_error_margin

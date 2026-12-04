@@ -134,7 +134,8 @@ def test_unreserved_zero_error_rows_and_other_rows_match_legacy(network):
     beta = fast.compute_beta_i(0, states[0], states, agents, DC, 0.1, v)
     robust = local_data(
         network, estimate=ConnectivityEstimate(0, lam, beta), obstacles=[obstacle],
-        robust_connectivity=replace(ROBUST, lambda_error_margin=0.0, gradient_error_margin=0.0),
+        robust_connectivity=replace(ROBUST, lambda_error_margin=0.0, gradient_error_margin=0.0,
+                                    actuator_box_reserve=0.0),
     )
     assert robust.P == exact.P and robust.q == exact.q == [0.0, 0.0]
     assert list(robust.robust_rows) == list(range(index, index + 4))
@@ -322,7 +323,7 @@ def test_multiple_active_rows_are_accepted_without_licq(network, monkeypatch):
                     robust_connectivity=settings)
     assert np.linalg.matrix_rank([row.coefficients for row in qp.robust_rows.values()]) == 2
     monkeypatch.setattr(local, "_solve_local_qp_osqp", lambda qp: local.LocalQPSolveResult(
-        (0.0, 0.0), True, "optimal_inaccurate", "optimal_inaccurate"))
+        (0.0, 0.0), True, "optimal", "optimal"))
     solved = local.solve_local_qp_detailed(qp)
     assert solved.success
     sign_checks = [check for check in solved.robust_acceptance.residuals if check.intended_residual is not None]

@@ -108,6 +108,7 @@ def build(cfg):
         fast_d_0=cfg.controller.safety_distance,
         fast_eta=cfg.fast_dynamics.eta,
         fast_epsilon_c=cfg.fast_dynamics.epsilon_c,
+        estimator_seed=cfg.simulation.seed,
     )
     return env, controller, simulator
 
@@ -150,6 +151,8 @@ def main() -> None:
         shutil.copy2(cfg.agents.initialization_log_path, out_dir / "initial_conditions.json")
     if args.max_steps is not None:
         cfg.simulation.steps = min(cfg.simulation.steps, args.max_steps)
+    if cfg.controller.robust_connectivity.enabled:
+        raise SystemExit("The legacy feasibility recorder uses exact spectra and global state. Use main.py for robust runs.")
     env, controller, simulator = build(cfg)
     if not isinstance(controller, DistributedController):
         raise SystemExit("Feasibility diagnostics apply to controller.mode == 'distributed' only.")

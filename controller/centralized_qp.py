@@ -106,10 +106,10 @@ def build_centralized_qp_data(
     if xi < 0.0:
         raise ValueError(f"xi must be >= 0, got {xi}.")
     robust_mode = robust_connectivity is not None and robust_connectivity.enabled
+    box = u_max
     if robust_mode:
         robust_connectivity.validate_coupling(alpha_connectivity, alpha_clf, debug_disable_clf_coupling)
-        if not math.isfinite(u_max) or u_max < 0:
-            raise ValueError("Robust mode requires a finite nonnegative actuator limit.")
+        box = robust_connectivity.optimization_box(u_max)
     if not robust_mode and enable_connectivity_constraint and lambda_2 is None:
         raise ValueError("Runtime lambda_2 is required when connectivity is enabled.")
     if not robust_mode and enable_connectivity_constraint and v2 is None:
@@ -362,7 +362,7 @@ def build_centralized_qp_data(
         for block, label, idx, coeff in rows:
             row = np.zeros((n_dec,), dtype=float)
             row[idx] = coeff
-            _append_joint_row(A, b, row_labels, row_blocks, row, u_max, label, block)
+            _append_joint_row(A, b, row_labels, row_blocks, row, box, label, block)
 
     block_counts = dict(Counter(row_blocks))
     return CentralizedQPData(
@@ -415,7 +415,8 @@ def solve_centralized_qp_with_status(
             {"polishing": False, **robust_tolerances} if qp_data.robust_u_max is not None else {"polish": False}
         )
         problem.solve(solver=cp.OSQP, warm_start=True, verbose=False, **options)
-        if problem.status not in ELIGIBLE_STATUSES or x.value is None:
+        eligible_statuses = {"optimal"} if qp_data.robust_u_max is not None else ELIGIBLE_STATUSES
+        if problem.status not in eligible_statuses or x.value is None:
             return np.zeros((n_dec,), dtype=float), False, f"solver status={problem.status}"
         candidate = np.asarray(x.value, dtype=float).reshape((-1,))
         if qp_data.robust_u_max is not None:

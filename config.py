@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from math import isfinite
-from numbers import Real
+from numbers import Integral, Real
 from typing import Any
 
 import yaml
@@ -67,19 +67,48 @@ class RobustConnectivityConfig:
     """Opt-in optimization settings. The default margins are empirical B+ values."""
 
     enabled: bool = False
-    lambda_error_margin: float = 0.011
-    gradient_error_margin: float = 0.045
+    lambda_error_margin: float | None = None
+    gradient_error_margin: float | None = None
     numerical_reserve: float = 1e-4
+    estimator_profile: str = "B+"
+    consensus_warmup_s: float = 0.2
+    coupled_warmup_s: float = 6.0
+    actuator_box_reserve: float = 1e-3
+    estimator_seed: int | None = None
+    debug_output: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
             raise ValueError("robust_connectivity.enabled must be a boolean.")
-        for name in ("lambda_error_margin", "gradient_error_margin", "numerical_reserve"):
+        if not isinstance(self.debug_output, bool):
+            raise ValueError("robust_connectivity.debug_output must be a boolean.")
+        if self.estimator_seed is not None and (
+            isinstance(self.estimator_seed, bool) or not isinstance(self.estimator_seed, Integral)
+            or self.estimator_seed < 0
+        ):
+            raise ValueError("robust_connectivity.estimator_seed must be a nonnegative integer.")
+        if self.estimator_profile not in ("B+", "B"):
+            raise ValueError("robust_connectivity.estimator_profile must be B+ or B.")
+        lambda_default, gradient_default = (0.011, 0.045) if self.estimator_profile == "B+" else (0.029, 0.089)
+        if self.lambda_error_margin is None:
+            object.__setattr__(self, "lambda_error_margin", lambda_default)
+        if self.gradient_error_margin is None:
+            object.__setattr__(self, "gradient_error_margin", gradient_default)
+        for name in ("lambda_error_margin", "gradient_error_margin", "numerical_reserve",
+                     "consensus_warmup_s", "coupled_warmup_s", "actuator_box_reserve"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value) or value < 0:
                 raise ValueError(f"robust_connectivity.{name} must be finite and nonnegative.")
         if self.enabled and self.numerical_reserve == 0:
             raise ValueError("robust_connectivity.numerical_reserve must be positive in robust mode.")
+
+    def optimization_box(self, u_max: float) -> float:
+        """Return the solver box. Acceptance still uses the original actuator limit."""
+        if not self.enabled:
+            return u_max
+        if not isfinite(u_max) or u_max < 0 or self.actuator_box_reserve > u_max:
+            raise ValueError("Robust actuator_box_reserve must not exceed a finite nonnegative u_max.")
+        return u_max - self.actuator_box_reserve
 
     def validate_coupling(
         self, alpha_connectivity: float, alpha_clf: float, debug_disable_clf_coupling: bool
@@ -116,6 +145,7 @@ class ControllerConfig:
         self.robust_connectivity.validate_coupling(
             self.alpha_connectivity, self.alpha_clf, self.debug_disable_clf_coupling
         )
+        self.robust_connectivity.optimization_box(self.u_max)
 
 
 @dataclass
