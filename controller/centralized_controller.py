@@ -47,6 +47,7 @@ class CentralizedController(Controller):
         if not isinstance(d_c, (int, float)):
             raise ValueError("compute_controls requires d_c.")
 
+        robust_mode = self.config.robust_connectivity.enabled
         qp_data = build_centralized_qp_data(
             all_agent_states=all_agent_states,
             all_fast_states=all_fast_states,
@@ -66,9 +67,12 @@ class CentralizedController(Controller):
             enable_connectivity_constraint=self.config.enable_connectivity_constraint,
             alpha_clf=self.config.alpha_clf,
             alpha_connectivity=self.config.alpha_connectivity,
-            lambda_2=float(kwargs["lambda_2"]) if "lambda_2" in kwargs else None,
-            v2=kwargs["v2"] if "v2" in kwargs else None,  # type: ignore[arg-type]
+            lambda_2=float(kwargs["lambda_2"]) if not robust_mode and "lambda_2" in kwargs else None,
+            v2=kwargs.get("v2") if not robust_mode else None,
             clf_coupling=self.config.clf_coupling,
+            robust_connectivity=self.config.robust_connectivity,
+            connectivity_estimates=kwargs.get("connectivity_estimates"),
+            debug_disable_clf_coupling=self.config.debug_disable_clf_coupling,
         )
 
         decision, solve_ok, reason = solve_centralized_qp_with_status(qp_data)
@@ -107,10 +111,10 @@ class CentralizedController(Controller):
                     }
                     for agent_id, agent_state in all_agent_states.items()
                 },
-                "lambda_2": float(kwargs["lambda_2"]) if "lambda_2" in kwargs else None,
+                "lambda_2": float(kwargs["lambda_2"]) if not robust_mode and "lambda_2" in kwargs else None,
                 "v2": (
                     {int(k): float(v) for k, v in kwargs["v2"].items()}
-                    if "v2" in kwargs and isinstance(kwargs["v2"], dict)
+                    if not robust_mode and isinstance(kwargs.get("v2"), dict)
                     else None
                 ),
             }

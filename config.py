@@ -6,7 +6,9 @@ This module defines typed dataclasses for the YAML schema and a single
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from math import isfinite
+from numbers import Real
 from typing import Any
 
 import yaml
@@ -60,6 +62,36 @@ class TargetConfig:
     epsilon: float
 
 
+@dataclass(frozen=True)
+class RobustConnectivityConfig:
+    """Opt-in optimization settings. The default margins are empirical B+ values."""
+
+    enabled: bool = False
+    lambda_error_margin: float = 0.011
+    gradient_error_margin: float = 0.045
+    numerical_reserve: float = 1e-4
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValueError("robust_connectivity.enabled must be a boolean.")
+        for name in ("lambda_error_margin", "gradient_error_margin", "numerical_reserve"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value) or value < 0:
+                raise ValueError(f"robust_connectivity.{name} must be finite and nonnegative.")
+        if self.enabled and self.numerical_reserve == 0:
+            raise ValueError("robust_connectivity.numerical_reserve must be positive in robust mode.")
+
+    def validate_coupling(
+        self, alpha_connectivity: float, alpha_clf: float, debug_disable_clf_coupling: bool
+    ) -> None:
+        if not self.enabled:
+            return
+        if isinstance(alpha_connectivity, bool) or alpha_connectivity != 1.0:
+            raise ValueError("Robust mode requires alpha_connectivity = 1.")
+        if isinstance(alpha_clf, bool) or alpha_clf != 1.0 or debug_disable_clf_coupling is not False:
+            raise ValueError("Robust mode requires alpha_clf = 1 and debug_disable_clf_coupling = false.")
+
+
 @dataclass
 class ControllerConfig:
     """Controller hyperparameters placeholder."""
@@ -76,6 +108,14 @@ class ControllerConfig:
     debug_disable_clf_coupling: bool = False
     # CLF mismatch weights: "gated" v_ij = h_ij sigma_i sigma_j (default); "communication" v_ij = h_ij.
     clf_coupling: str = "gated"
+    robust_connectivity: RobustConnectivityConfig = field(default_factory=RobustConnectivityConfig)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.robust_connectivity, RobustConnectivityConfig):
+            raise ValueError("controller.robust_connectivity must be a RobustConnectivityConfig.")
+        self.robust_connectivity.validate_coupling(
+            self.alpha_connectivity, self.alpha_clf, self.debug_disable_clf_coupling
+        )
 
 
 @dataclass
@@ -167,7 +207,12 @@ def load_config(path: str) -> Config:
         )
         obstacles = ObstaclesConfig(**raw["obstacles"])
         target = TargetConfig(**raw["target"])
-        controller = ControllerConfig(**raw["controller"])
+        raw_controller = dict(raw["controller"])
+        if "robust_connectivity" in raw_controller:
+            raw_controller["robust_connectivity"] = RobustConnectivityConfig(
+                **raw_controller["robust_connectivity"]
+            )
+        controller = ControllerConfig(**raw_controller)
         fast_dynamics = FastDynamicsConfig(**raw["fast_dynamics"])
     except KeyError as exc:
         raise ValueError(f"Missing required config section/key: {exc}") from exc
@@ -226,6 +271,9 @@ def load_config(path: str) -> Config:
         raise ValueError(f"fast_dynamics.d_c must be > 0, got {fast_dynamics.d_c}.")
     if fast_dynamics.eta < 0:
         raise ValueError(f"fast_dynamics.eta must be >= 0, got {fast_dynamics.eta}.")
+    if controller.robust_connectivity.enabled and controller.enable_connectivity_constraint:
+        if agents.num_agents < 2 or not isfinite(fast_dynamics.eta) or fast_dynamics.eta <= 0:
+            raise ValueError("Robust connectivity requires at least two agents and finite eta > 0.")
     if fast_dynamics.epsilon_c <= 0:
         raise ValueError(
             f"fast_dynamics.epsilon_c must be > 0, got {fast_dynamics.epsilon_c}."

@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from typing import Any
 
 import numpy as np
 
+from config import RobustConnectivityConfig
 from controller.constraints import obstacle_constraint_coefficients
 from controller.fast_dynamics import clf_coupling_gates, compute_V_i, compute_beta_i, h_ij
+from controller.robust_connectivity import ConnectivityEstimate, build_robust_connectivity_rows
+from controller.robust_qp_acceptance import (
+    ELIGIBLE_STATUSES,
+    UnscaledConnectivityRow,
+    verify_robust_qp_candidate,
+)
 from models.agent import AgentState, Vector2
 from models.environment import CircularObstacle
 from models.fast_state import FastState
@@ -30,6 +37,8 @@ class CentralizedQPData:
     control_dim: int
     z_dim: int
     block_counts: dict[str, int]
+    robust_u_max: float | None = None
+    robust_rows: dict[int, UnscaledConnectivityRow] = field(default_factory=dict)
 
 
 def _append_joint_row(
@@ -41,7 +50,7 @@ def _append_joint_row(
     b_val: float,
     label: str,
     block: str,
-) -> None:
+) -> float:
     a = np.asarray(a_row, dtype=float)
     b_scalar = float(b_val)
     a_norm = float(np.linalg.norm(a))
@@ -50,6 +59,7 @@ def _append_joint_row(
     b.append(b_scalar / scale)
     row_labels.append(label)
     row_blocks.append(block)
+    return scale
 
 
 def _ordered_pair(i: int, j: int) -> tuple[int, int]:
@@ -76,9 +86,12 @@ def build_centralized_qp_data(
     enable_connectivity_constraint: bool,
     alpha_clf: float,
     alpha_connectivity: float,
-    lambda_2: float | None,
-    v2: dict[int, float] | None,
+    lambda_2: float | None = None,
+    v2: dict[int, float] | None = None,
     clf_coupling: str = "gated",
+    robust_connectivity: RobustConnectivityConfig | None = None,
+    connectivity_estimates: dict[int, ConnectivityEstimate] | None = None,
+    debug_disable_clf_coupling: bool = False,
 ) -> CentralizedQPData:
     """Build the centralized QP over stacked controls and mismatch variables.
 
@@ -92,9 +105,14 @@ def build_centralized_qp_data(
         raise ValueError("At least one agent is required.")
     if xi < 0.0:
         raise ValueError(f"xi must be >= 0, got {xi}.")
-    if enable_connectivity_constraint and lambda_2 is None:
+    robust_mode = robust_connectivity is not None and robust_connectivity.enabled
+    if robust_mode:
+        robust_connectivity.validate_coupling(alpha_connectivity, alpha_clf, debug_disable_clf_coupling)
+        if not math.isfinite(u_max) or u_max < 0:
+            raise ValueError("Robust mode requires a finite nonnegative actuator limit.")
+    if not robust_mode and enable_connectivity_constraint and lambda_2 is None:
         raise ValueError("Runtime lambda_2 is required when connectivity is enabled.")
-    if enable_connectivity_constraint and v2 is None:
+    if not robust_mode and enable_connectivity_constraint and v2 is None:
         raise ValueError("Runtime v2 is required when connectivity is enabled.")
 
     control_dim = 2 * n_agents
@@ -210,7 +228,35 @@ def build_centralized_qp_data(
                 "obstacle",
             )
 
-    if enable_connectivity_constraint:
+    robust_rows: dict[int, UnscaledConnectivityRow] = {}
+    if enable_connectivity_constraint and robust_mode:
+        if connectivity_estimates is None or set(connectivity_estimates) != set(agent_ids):
+            raise ValueError("Robust augmented QP requires one local estimate for every agent.")
+        weights = {
+            (i, j): h_ij(all_agent_states[i].position, all_agent_states[j].position, d_c)
+            for i, j in pair_index
+        }
+        for i in agent_ids:
+            rows = build_robust_connectivity_rows(
+                connectivity_estimates[i], agent_id=i, settings=robust_connectivity,
+                n_agents=n_agents, eta=eta, alpha_connectivity=alpha_connectivity,
+            )
+            intended, reserved = rows.right_hand_sides(0.0)
+            row = np.zeros((n_dec,), dtype=float)
+            for j in agent_ids:
+                if j != i:
+                    coupling = rows.alpha_connectivity * weights[_ordered_pair(i, j)]
+                    row[z_c_index[i]] += coupling
+                    row[z_c_index[j]] = -coupling
+            ux_i, uy_i = u_index[i]
+            for index, normal in enumerate(rows.normals):
+                row[ux_i], row[uy_i] = normal
+                row_index = len(A)
+                scale = _append_joint_row(
+                    A, b, row_labels, row_blocks, row, reserved, rows.label(index), "connectivity"
+                )
+                robust_rows[row_index] = UnscaledConnectivityRow(tuple(row.tolist()), intended, reserved, scale)
+    elif enable_connectivity_constraint:
         for i in agent_ids:
             state_i = all_fast_states[i]
             beta_i = compute_beta_i(
@@ -330,6 +376,8 @@ def build_centralized_qp_data(
         control_dim=control_dim,
         z_dim=z_dim,
         block_counts=block_counts,
+        robust_u_max=u_max if robust_mode else None,
+        robust_rows=robust_rows,
     )
 
 
@@ -362,10 +410,23 @@ def solve_centralized_qp_with_status(
         if A.shape[0] > 0:
             constraints.append(A @ x <= b)
         problem = cp.Problem(cp.Minimize(objective), constraints)
-        problem.solve(solver=cp.OSQP, warm_start=True, verbose=False, polish=False)
-        if problem.status not in {"optimal", "optimal_inaccurate"} or x.value is None:
+        robust_tolerances = {"eps_abs": 1e-5, "eps_rel": 1e-5}
+        options = (
+            {"polishing": False, **robust_tolerances} if qp_data.robust_u_max is not None else {"polish": False}
+        )
+        problem.solve(solver=cp.OSQP, warm_start=True, verbose=False, **options)
+        if problem.status not in ELIGIBLE_STATUSES or x.value is None:
             return np.zeros((n_dec,), dtype=float), False, f"solver status={problem.status}"
-        return np.asarray(x.value, dtype=float).reshape((-1,)), True, str(problem.status)
+        candidate = np.asarray(x.value, dtype=float).reshape((-1,))
+        if qp_data.robust_u_max is not None:
+            acceptance = verify_robust_qp_candidate(
+                candidate, decision_dim=n_dec, control_dim=qp_data.control_dim, u_max=qp_data.robust_u_max,
+                A=qp_data.A, b=qp_data.b, labels=qp_data.row_labels,
+                connectivity_rows=qp_data.robust_rows, **robust_tolerances,
+            )
+            if acceptance.failures:
+                return candidate, False, f"{problem.status}: {acceptance.failures[0]}"
+        return candidate, True, str(problem.status)
     except Exception as exc:
         return np.zeros((len(qp_data.q),), dtype=float), False, f"exception: {exc}"
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
+
 from config import ControllerConfig
 from controller.base_controller import Controller
 from controller.constraints import obstacle_constraint_coefficients
@@ -280,7 +282,8 @@ class DistributedController(Controller):
                 "compute_control requires fast_state/all_fast_states/all_agent_states/d_c."
             )
 
-        if self.config.enable_connectivity_constraint:
+        robust_mode = self.config.robust_connectivity.enabled
+        if self.config.enable_connectivity_constraint and not robust_mode:
             if "lambda_2" not in kwargs or "v2" not in kwargs:
                 raise ValueError(
                     "Connectivity is enabled, but runtime lambda_2/v2 were not provided."
@@ -313,9 +316,12 @@ class DistributedController(Controller):
             alpha_connectivity=self.config.alpha_connectivity,
             debug_disable_clf_coupling=self.config.debug_disable_clf_coupling,
             clf_coupling=self.config.clf_coupling,
-            lambda_2=float(kwargs["lambda_2"]) if "lambda_2" in kwargs else None,
-            v2=kwargs["v2"] if "v2" in kwargs else None,  # type: ignore[arg-type]
+            lambda_2=float(kwargs["lambda_2"]) if not robust_mode and "lambda_2" in kwargs else None,
+            v2=kwargs.get("v2") if not robust_mode else None,
             n_agents=int(kwargs.get("n_agents", len(all_agent_states))),
+            robust_connectivity=self.config.robust_connectivity,
+            connectivity_estimate=kwargs.get("connectivity_estimate"),
+            connectivity_allocation=kwargs.get("connectivity_allocation"),
         )
         qp_data = build_local_qp_data(**qp_kwargs)
         if (
@@ -365,6 +371,29 @@ class DistributedController(Controller):
                 env=env,
                 runtime_kwargs=kwargs,
             )
+        if robust_mode:
+            diagnostic = {
+                "step_idx": step_idx,
+                "agent_id": agent.agent_id,
+                "solver_status": solve_result.status,
+                "solver_primal_residual": solve_result.pri_res,
+                "solver_dual_residual": solve_result.dua_res,
+                "solve_reason": reason,
+                "solve_ok": solve_ok,
+                "u_solver": u_star,
+                "u_returned": u_star if solve_ok else None,
+                "row_labels": qp_data.row_labels,
+                "A_raw": qp_data.A_raw,
+                "b_raw": qp_data.b_raw,
+                "connectivity": asdict(qp_data.connectivity) if qp_data.connectivity is not None else None,
+                "acceptance": asdict(solve_result.robust_acceptance)
+                if solve_result.robust_acceptance is not None else None,
+            }
+            if self.store_qp_debug_records and isinstance(step_idx, int):
+                self.qp_debug_records[(step_idx, agent.agent_id)] = diagnostic
+            if not solve_ok:
+                raise LocalQPInfeasibleError(step_idx=step_idx, agent_id=agent.agent_id, diagnostics=diagnostic)
+            return u_star
         z_pair_snapshot: dict[int, tuple[float, float]] = {
             j: (edge.self_component, edge.neighbor_component)
             for j, edge in fast_state.z_pair.items()

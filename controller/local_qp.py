@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
 
+from config import RobustConnectivityConfig
 from controller.constraints import obstacle_constraint_coefficients
 from controller.fast_dynamics import (
     clf_coupling_gates,
@@ -23,9 +24,32 @@ from controller.fast_dynamics import (
     compute_beta_i,
     h_ij,
 )
+from controller.robust_connectivity import (
+    AllocationEpoch,
+    ConnectivityAllocation,
+    ConnectivityBlockFeasibility,
+    ConnectivityEstimate,
+    build_robust_connectivity_rows,
+    connectivity_block_feasibility,
+)
+from controller.robust_qp_acceptance import (
+    ELIGIBLE_STATUSES,
+    RobustQPAcceptance,
+    UnscaledConnectivityRow,
+    verify_robust_qp_candidate,
+)
 from models.agent import AgentState, Vector2
 from models.environment import CircularObstacle
 from models.fast_state import FastState
+
+
+@dataclass
+class LocalConnectivityDiagnostics:
+    estimate: ConnectivityEstimate
+    epoch: AllocationEpoch
+    mismatch: float
+    intended: ConnectivityBlockFeasibility
+    reserved: ConnectivityBlockFeasibility
 
 
 @dataclass
@@ -41,6 +65,9 @@ class LocalQPData:
     # Kept for diagnostics only; the solver uses A/b above.
     A_raw: list[list[float]] = field(default_factory=list)
     b_raw: list[float] = field(default_factory=list)
+    robust_u_max: float | None = None
+    robust_rows: dict[int, UnscaledConnectivityRow] = field(default_factory=dict)
+    connectivity: LocalConnectivityDiagnostics | None = None
 
 
 @dataclass
@@ -56,12 +83,15 @@ class LocalQPSolveResult:
     wall_time: float | None = None
     pri_res: float | None = None
     dua_res: float | None = None
+    robust_acceptance: RobustQPAcceptance | None = None
 
 
 def solve_local_qp(qp_data: LocalQPData) -> tuple[float, float]:
     """Solve local QP with OSQP and return (u_x, u_y)."""
-    u, _, _ = solve_local_qp_with_status(qp_data)
-    return u
+    result = solve_local_qp_detailed(qp_data)
+    if qp_data.robust_u_max is not None and not result.success:
+        raise ValueError(result.reason)
+    return result.u
 
 
 def solve_local_qp_with_status(
@@ -149,6 +179,29 @@ def _osqp_residuals(results: Any) -> tuple[float | None, float | None]:
 
 def solve_local_qp_detailed(qp_data: LocalQPData) -> LocalQPSolveResult:
     """Solve local QP and return the solution with the raw solver status."""
+    result = _solve_local_qp_osqp(qp_data)
+    if qp_data.robust_u_max is None:
+        return result
+    if not result.success or result.status not in ELIGIBLE_STATUSES:
+        return replace(
+            result, success=False,
+            robust_acceptance=RobustQPAcceptance((f"Rejected solver result: {result.reason}",)),
+        )
+    try:
+        acceptance = verify_robust_qp_candidate(
+            result.u, decision_dim=2, control_dim=2, u_max=qp_data.robust_u_max,
+            A=qp_data.A, b=qp_data.b, labels=qp_data.row_labels,
+            connectivity_rows=qp_data.robust_rows,
+            eps_abs=_OSQP_SETTINGS["eps_abs"], eps_rel=_OSQP_SETTINGS["eps_rel"],
+        )
+    except (ArithmeticError, ValueError) as exc:
+        acceptance = RobustQPAcceptance((f"Residual verification failed: {exc}",))
+    if acceptance.failures:
+        return replace(result, success=False, reason=acceptance.failures[0], robust_acceptance=acceptance)
+    return replace(result, robust_acceptance=acceptance)
+
+
+def _solve_local_qp_osqp(qp_data: LocalQPData) -> LocalQPSolveResult:
     # Fallback policy: if assembly/solve fails or problem is not solved reliably,
     # return (0.0, 0.0) so control remains well-defined and simulation can continue.
     try:
@@ -209,7 +262,7 @@ def solve_local_qp_detailed(qp_data: LocalQPData) -> LocalQPSolveResult:
             dua_res=dua_res,
         )
 
-        if status not in {"optimal", "optimal_inaccurate"} or results.x is None:
+        if status not in ELIGIBLE_STATUSES or results.x is None:
             # WARNING: Fallback path if QP is infeasible or solver failed.
             return LocalQPSolveResult((0.0, 0.0), False, f"solver status={status}", **details)
 
@@ -228,7 +281,7 @@ def _append_row(
     label: str,
     A_raw: list[list[float]] | None = None,
     b_raw: list[float] | None = None,
-) -> None:
+) -> float:
     # Numerically equivalent positive row scaling: (a^T u <= b) -> ((a/s)^T u <= b/s)
     # with s = max(||a||_2, |b|, 1e-8).
     a0 = float(a_row[0])
@@ -243,6 +296,7 @@ def _append_row(
     if A_raw is not None and b_raw is not None:
         A_raw.append([a0, a1])
         b_raw.append(b_scalar)
+    return s
 
 
 def build_pairwise_constraint_row(
@@ -553,6 +607,9 @@ def build_local_qp_data(
     v2: dict[int, float] | None = None,
     n_agents: int | None = None,
     clf_coupling: str = "gated",
+    robust_connectivity: RobustConnectivityConfig | None = None,
+    connectivity_estimate: ConnectivityEstimate | None = None,
+    connectivity_allocation: ConnectivityAllocation | None = None,
 ) -> LocalQPData:
     """Build local QP data for one agent i using current fast mismatch states."""
     # ###### check 
@@ -567,9 +624,14 @@ def build_local_qp_data(
         n_agents = len(all_fast_states)
     if n_agents <= 0:
         raise ValueError(f"n_agents must be > 0, got {n_agents}.")
-    if enable_connectivity_constraint and lambda_2 is None:
+    robust_mode = robust_connectivity is not None and robust_connectivity.enabled
+    if robust_mode:
+        robust_connectivity.validate_coupling(alpha_connectivity, alpha_clf, debug_disable_clf_coupling)
+        if not math.isfinite(u_max) or u_max < 0:
+            raise ValueError("Robust mode requires a finite nonnegative actuator limit.")
+    if not robust_mode and enable_connectivity_constraint and lambda_2 is None:
         raise ValueError("Runtime lambda_2 is required when connectivity constraint is enabled.")
-    if enable_connectivity_constraint and v2 is None:
+    if not robust_mode and enable_connectivity_constraint and v2 is None:
         raise ValueError("Runtime v2 is required when connectivity constraint is enabled.")
 
     x_i = all_agent_states[i].position
@@ -580,6 +642,8 @@ def build_local_qp_data(
     row_labels: list[str] = []
     A_raw: list[list[float]] = []
     b_raw: list[float] = []
+    robust_rows: dict[int, UnscaledConnectivityRow] = {}
+    connectivity = None
 
     for j, z_edge in state.z_pair.items():
         if j not in all_agent_states:
@@ -619,7 +683,29 @@ def build_local_qp_data(
         )
         _append_row(A, b, row_labels, a_row, b_val, label, A_raw, b_raw)
 
-    if enable_connectivity_constraint:
+    if enable_connectivity_constraint and robust_mode:
+        rows = build_robust_connectivity_rows(
+            connectivity_estimate, agent_id=i, settings=robust_connectivity,
+            n_agents=n_agents, eta=eta, alpha_connectivity=alpha_connectivity,
+        )
+        if not isinstance(connectivity_allocation, ConnectivityAllocation):
+            raise ValueError("Robust QP requires a committed connectivity allocation.")
+        connectivity_allocation.validate_for(i, step_idx)
+        if connectivity_allocation.epoch[1] != 0:
+            raise ValueError("Robust QP requires the pre-substep allocation (substep 0).")
+        mismatch = connectivity_allocation.mismatch(state.z_c)
+        intended_rhs, reserved_rhs = rows.right_hand_sides(mismatch)
+        limits = (u_max, u_max)
+        connectivity = LocalConnectivityDiagnostics(
+            rows.estimate, connectivity_allocation.epoch, mismatch,
+            connectivity_block_feasibility(rows.estimate.gradient, rows.error_radii, limits, -intended_rhs),
+            connectivity_block_feasibility(rows.estimate.gradient, rows.error_radii, limits, -reserved_rhs),
+        )
+        for index, normal in enumerate(rows.normals):
+            row_index = len(A)
+            scale = _append_row(A, b, row_labels, normal, reserved_rhs, rows.label(index), A_raw, b_raw)
+            robust_rows[row_index] = UnscaledConnectivityRow(normal, intended_rhs, reserved_rhs, scale)
+    elif enable_connectivity_constraint:
         a_row, b_val, label = build_connectivity_constraint_row(
             i=i,
             state=state,
@@ -655,4 +741,7 @@ def build_local_qp_data(
     for a_row, b_val, label in build_actuator_box_rows(u_max=u_max):
         _append_row(A, b, row_labels, a_row, b_val, label, A_raw, b_raw)
 
-    return LocalQPData(P=P, q=q, A=A, b=b, row_labels=row_labels, A_raw=A_raw, b_raw=b_raw)
+    return LocalQPData(
+        P=P, q=q, A=A, b=b, row_labels=row_labels, A_raw=A_raw, b_raw=b_raw,
+        robust_u_max=u_max if robust_mode else None, robust_rows=robust_rows, connectivity=connectivity,
+    )

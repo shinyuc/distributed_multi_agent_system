@@ -10,10 +10,18 @@ from __future__ import annotations
 import math
 from typing import Any
 
+from config import RobustConnectivityConfig
 from controller.constraints import obstacle_constraint_value
+from controller.robust_connectivity import (
+    ConnectivityAllocation,
+    ConnectivityEstimate,
+    RobustConnectivityStep,
+    build_robust_connectivity_rows,
+    step_robust_connectivity,
+)
 from models.agent import AgentState, Vector2
 from models.environment import CircularObstacle
-from models.fast_state import EdgeDualState, EdgeMismatchState, FastState
+from models.fast_state import EdgeDualState, EdgeMismatchState, FastState, ZERO_CONNECTIVITY_MULTIPLIERS
 
 
 CLF_COUPLING_MODES = ("gated", "communication")
@@ -387,6 +395,7 @@ def update_w(
     epsilon: float,
     epsilon_c: float = 0.5,
     v2: dict[int, float] | None = None,
+    connectivity_primal_term: Vector2 | None = None,
     **extra: Any,
 ) -> Vector2:
     """Update the fast variable w_i with forward Euler.
@@ -454,17 +463,18 @@ def update_w(
                 f"contribution_norm={contribution_norm:.12f}"
             )
 
-    beta_i = compute_beta_i(
-        i=i,
-        state=state,
-        all_fast_states=all_fast_states,
-        all_agent_states=all_agent_states,
-        d_c=d_c,
-        epsilon_c=epsilon_c,
-        v2=v2,
-    )
-    y_i_c = state.y_c
-    beta_term = (beta_i[0] * y_i_c, beta_i[1] * y_i_c)
+    beta_term = connectivity_primal_term
+    if beta_term is None:
+        beta_i = compute_beta_i(
+            i=i,
+            state=state,
+            all_fast_states=all_fast_states,
+            all_agent_states=all_agent_states,
+            d_c=d_c,
+            epsilon_c=epsilon_c,
+            v2=v2,
+        )
+        beta_term = (beta_i[0] * state.y_c, beta_i[1] * state.y_c)
 
     v_i = compute_V_i(x_i=x_i, target_center=target_center, sigma=sigma, epsilon=epsilon)
     clf_term = compute_clf_gradient_term(
@@ -558,7 +568,10 @@ def update_w(
         rhs_norm = math.sqrt(total_rhs[0] * total_rhs[0] + total_rhs[1] * total_rhs[1])
         print(f"[DEBUG update_w rhs] step={step_idx}, agent={i}")
         print(f"  w_old=({w_old[0]:.12f}, {w_old[1]:.12f})")
-        print(f"  y_c={y_i_c:.12f}")
+        if connectivity_primal_term is None:
+            print(f"  y_c={state.y_c:.12f}")
+        else:
+            print(f"  y_c_signs={state.y_c_signs}")
         print(f"  y_clf={state.y_clf:.12f}")
         print(f"  y_obs={[float(value) for value in state.y_obs]}")
         print(f"  y_u={[float(value) for value in state.y_u]}")
@@ -570,7 +583,8 @@ def update_w(
             f"  pairwise_term=({pair_sum_term[0]:.12f}, {pair_sum_term[1]:.12f}), "
             f"norm={pair_sum_norm:.12f}"
         )
-        print(f"  beta_i=({beta_i[0]:.12f}, {beta_i[1]:.12f})")
+        if connectivity_primal_term is None:
+            print(f"  beta_i=({beta_i[0]:.12f}, {beta_i[1]:.12f})")
         print(
             f"  connectivity_term=({beta_term[0]:.12f}, {beta_term[1]:.12f}), "
             f"norm={beta_term_norm:.12f}"
@@ -881,6 +895,7 @@ def update_y_components(
     n_agents: int | None = None,
     N: int | None = None,
     clf_coupling: str = "gated",
+    use_exact_connectivity: bool = True,
     **extra: Any,
 ) -> tuple[dict[int, EdgeDualState], float, float, list[float], list[float]]:
     """Update rule placeholder for stacked dual variable y_i.
@@ -923,9 +938,9 @@ def update_y_components(
         raise ValueError(f"n_agents must be > 0, got {n_agents}.")
     if eta is None:
         eta = 0.0
-    if lambda_2 is None:
+    if use_exact_connectivity and lambda_2 is None:
         raise ValueError("Runtime lambda_2 is required for connectivity y_c dynamics.")
-    if v2 is None:
+    if use_exact_connectivity and v2 is None:
         raise ValueError("Runtime v2 is required for connectivity y_c dynamics.")
     if gamma_3 is None:
         gamma_3 = 1.0  # TODO: thread paper gamma_3 explicitly from config.
@@ -1013,24 +1028,25 @@ def update_y_components(
             neighbor_component=y_edge.neighbor_component,
         )
 
-    g_c = connectivity_constraint_value(
-        i=i,
-        state=state,
-        all_fast_states=all_fast_states,
-        x_i=x_i,
-        all_agent_states=all_agent_states,
-        w_i=state.w,
-        eta=eta,
-        lambda_2=lambda_2,
-        d_c=d_c,
-        epsilon_c=epsilon_c,
-        v2=v2,
-        n_agents=n_agents,
-    )
-    y_c_old = state.y_c
-    projected_rhs_c = project_plus(a=g_c, b=y_c_old)
-    y_c_new = y_c_old + (dt / tau) * projected_rhs_c
-    y_c_new = max(0.0, y_c_new)
+    y_c_new = 0.0
+    if use_exact_connectivity:
+        g_c = connectivity_constraint_value(
+            i=i,
+            state=state,
+            all_fast_states=all_fast_states,
+            x_i=x_i,
+            all_agent_states=all_agent_states,
+            w_i=state.w,
+            eta=eta,
+            lambda_2=lambda_2,
+            d_c=d_c,
+            epsilon_c=epsilon_c,
+            v2=v2,
+            n_agents=n_agents,
+        )
+        y_c_old = state.y_c
+        projected_rhs_c = project_plus(a=g_c, b=y_c_old)
+        y_c_new = max(0.0, y_c_old + (dt / tau) * projected_rhs_c)
 
     v_i_clf = compute_V_i(x_i=x_i, target_center=target_center, sigma=sigma, epsilon=epsilon)
     h_i_clf = math.exp(-1.0 / v_i_clf) if v_i_clf > 0.0 else 0.0
@@ -1129,22 +1145,54 @@ def update_y_components(
     return updated_y_pair, y_c_new, y_clf_new, y_obs_new, y_u_new
 
 
-def update_fast_state(state: FastState, **kwargs: Any) -> FastState:
+def update_fast_state(
+    state: FastState,
+    *,
+    robust_connectivity: RobustConnectivityConfig | None = None,
+    connectivity_estimate: ConnectivityEstimate | None = None,
+    connectivity_allocation: ConnectivityAllocation | None = None,
+    enable_connectivity_constraint: bool = True,
+    alpha_connectivity: float = 1.0,
+    **kwargs: Any,
+) -> FastState:
     """Orchestrate one fast-state update for a single agent.
-
-    This calls the component update functions in a clear order and returns a new
-    FastState. Mathematical update formulas are deferred to a later step.
 
     The fast-state update uses synchronous explicit Euler from the old snapshot
     provided in ``state``/``all_fast_states``. In particular, ``update_y_components``
     intentionally uses ``state.w`` rather than ``w_new``.
     """
 
-    w_new = update_w(state=state, **kwargs)
+    robust_step = None
+    if robust_connectivity is not None and robust_connectivity.enabled:
+        robust_connectivity.validate_coupling(
+            alpha_connectivity, kwargs["alpha_clf"], kwargs.get("debug_disable_clf_coupling", False)
+        )
+        robust_step = RobustConnectivityStep((0.0, 0.0), 0.0, ZERO_CONNECTIVITY_MULTIPLIERS)
+        if enable_connectivity_constraint:
+            if not isinstance(connectivity_allocation, ConnectivityAllocation):
+                raise ValueError("Robust fast dynamics require a connectivity allocation snapshot.")
+            connectivity_allocation.validate_for(kwargs["i"], kwargs.get("step_idx"))
+            n_agents = kwargs.get("n_agents")
+            if n_agents is None:
+                n_agents = kwargs.get("N")
+            if n_agents is None:
+                n_agents = len(kwargs["all_fast_states"])
+            rows = build_robust_connectivity_rows(
+                connectivity_estimate, agent_id=kwargs["i"], settings=robust_connectivity,
+                n_agents=n_agents, eta=kwargs.get("eta", 0.0), alpha_connectivity=alpha_connectivity,
+            )
+            robust_step = step_robust_connectivity(
+                rows, connectivity_allocation, state, dt=kwargs["dt"], tau=kwargs["tau"], xi=kwargs["xi"],
+            )
+    w_new = update_w(
+        state=state, connectivity_primal_term=None if robust_step is None else robust_step.primal_term, **kwargs
+    )
     z_pair_new = update_z_pair(state=state, **kwargs)
-    z_c_new = update_z_c(state=state, **kwargs)
+    z_c_new = update_z_c(state=state, **kwargs) if robust_step is None else robust_step.z_c
     z_clf_new = update_z_clf(state=state, **kwargs)
-    y_pair_new, y_c_new, y_clf_new, y_obs_new, y_u_new = update_y_components(state=state, **kwargs)
+    y_pair_new, y_c_new, y_clf_new, y_obs_new, y_u_new = update_y_components(
+        state=state, use_exact_connectivity=robust_step is None, **kwargs
+    )
 
     return FastState(
         w=w_new,
@@ -1156,4 +1204,5 @@ def update_fast_state(state: FastState, **kwargs: Any) -> FastState:
         y_clf=y_clf_new,
         y_obs=y_obs_new,
         y_u=y_u_new,
+        y_c_signs=ZERO_CONNECTIVITY_MULTIPLIERS if robust_step is None else robust_step.multipliers,
     )

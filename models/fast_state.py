@@ -10,6 +10,9 @@ from dataclasses import dataclass
 
 from models.agent import Vector2
 
+ConnectivityMultipliers = tuple[float, float, float, float]
+ZERO_CONNECTIVITY_MULTIPLIERS: ConnectivityMultipliers = (0.0, 0.0, 0.0, 0.0)
+
 
 @dataclass
 class EdgeMismatchState:
@@ -60,6 +63,8 @@ class FastState:
     y_clf: float
     y_obs: list[float]
     y_u: list[float]
+    # Robust sign multipliers in (--, -+, +-, ++) order. The legacy scalar stays separate.
+    y_c_signs: ConnectivityMultipliers = ZERO_CONNECTIVITY_MULTIPLIERS
 
 
 def init_fast_state_complete_graph(i: int, n_agents: int, n_obstacles: int = 0) -> FastState:
