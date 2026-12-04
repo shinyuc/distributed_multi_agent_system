@@ -6,15 +6,22 @@ import copy
 import traceback
 from dataclasses import asdict, dataclass, field, replace
 from math import isfinite, sqrt
+from time import perf_counter
 from typing import Any
 
 from controller.base_controller import Controller
 from controller.centralized_controller import CentralizedQPInfeasibleError
+from controller.centralized_exact_controller import CentralizedExactController
+from controller.centralized_exact_qp import (
+    ACCEPTANCE_TOLERANCE, ACTUATOR_RESERVE, CONNECTIVITY_RESERVE_PER_AGENT, INITIAL_TOLERANCE,
+    OBSTACLE_SCALED_RESERVE, RETRY_TOLERANCE,
+)
 from controller.distributed_controller import DistributedController, LocalQPInfeasibleError, robust_qp_failure_kind
 from controller.fast_dynamics import alpha_ij_connectivity, connectivity_sigma, update_fast_state
 from controller.robust_connectivity import aggregate_connectivity_multiplier
 from connectivity_estimation.geometry import GraphParameters
 from connectivity_estimation.scheduler import EstimatorRuntimeError
+from diagnostics.centralized_exact_stream import FORMAT, VERSION, CentralizedExactTraceWriter
 from diagnostics.robust_stream import RobustTraceWriter
 from models.agent import AgentState, Vector2
 from models.environment import Environment
@@ -32,6 +39,12 @@ TERMINATION_REASONS = (
     "centralized_qp_failure",  # the joint QP failed (centralized mode)
     "numerical_guard",         # fast-state explosion guard tripped
     "exception",               # any other unexpected exception
+    "spectral_reference_failure",
+    "original_qp_infeasible",
+    "reserve_induced_qp_infeasibility",
+    "qp_infeasibility_unresolved",
+    "qp_solver_failure",
+    "numerical_solution_rejection",
 )
 SOLVER_INFEASIBLE_STATUSES = {"infeasible", "infeasible_inaccurate"}
 
@@ -132,7 +145,8 @@ class Simulator:
         if fast_target_center is None:
             fast_target_center = env.target.center
         if fast_sigma is None:
-            fast_sigma = [[1.0, 0.0], [0.0, 1.0]]
+            exact_target = env.target.Sigma if isinstance(controller, CentralizedExactController) else None
+            fast_sigma = exact_target if exact_target is not None else [[1.0, 0.0], [0.0, 1.0]]
         if (
             len(fast_sigma) != 2
             or any(len(row) != 2 for row in fast_sigma)
@@ -158,7 +172,9 @@ class Simulator:
 
         self.env = env
         self.agents: list[AgentState] = env.agents
-        self.fast_states: dict[int, FastState] = self.initialize_fast_states()
+        self.fast_states: dict[int, FastState] = (
+            {} if isinstance(controller, CentralizedExactController) else self.initialize_fast_states()
+        )
         self.controller = controller
         self.dt = dt
         self.steps = steps
@@ -176,7 +192,7 @@ class Simulator:
         self.fast_lambda_2 = fast_lambda_2
         self.fast_v2 = fast_v2
         self.fast_v2_map: dict[int, float] | None = None
-        if fast_v2 is not None:
+        if fast_v2 is not None and not isinstance(controller, CentralizedExactController):
             self.fast_v2_map = {agent.agent_id: float(fast_v2[agent.agent_id]) for agent in env.agents}
         self._robust_runtime: RobustRuntime | None = None
         self._robust_has_run = False
@@ -739,11 +755,138 @@ class Simulator:
             raise NumericalGuardError(f"Invalid robust fast state for agent {agent_id} at tick {tick}.")
         self._check_fast_state_explosion(tick, agent_id, state)
 
+    def _run_centralized_exact(
+        self, trace: CentralizedExactTraceWriter | None, provenance: dict[str, Any],
+    ) -> SimulationResult:
+        controller = self.controller
+        assert isinstance(controller, CentralizedExactController)
+        started = perf_counter()
+        graph = GraphParameters(self.fast_d_c, self.fast_epsilon_c)
+        agents = self._agent_state_map()
+        if len(agents) != len(self.agents):
+            raise ValueError("A centralized physical solve requires unique agent IDs.")
+        controls_history = self._init_control_history()
+        trajectories = [self.env.agent_positions()]
+        min_distances = [self._min_inter_agent_distance(trajectories[0])]
+        min_clearances = [self._min_obstacle_clearance(trajectories[0])]
+        entries = {i: None for i in agents}
+        self._update_first_target_entry(entries, 0)
+        if trace is not None:
+            trace.write("header", {
+                "format": FORMAT, "version": VERSION, "method": "centralized_exact",
+                "agent_ids": sorted(agents), "dt": self.dt, "steps_configured": self.steps,
+                "fast_substeps": 0, "estimator_warmup_s": 0.0,
+                "initial_positions": {i: agent.position for i, agent in agents.items()},
+                "safety_distance": controller.config.safety_distance, "obstacles": self.env.obstacles,
+                "target": {"center": self.fast_target_center, "sigma": self.fast_sigma, "epsilon": self.fast_epsilon},
+                "graph": graph, "eta": self.fast_eta, "provenance": provenance,
+                "numerics": {
+                    "eps_initial": INITIAL_TOLERANCE, "eps_retry": RETRY_TOLERANCE,
+                    "eps_acceptance": ACCEPTANCE_TOLERANCE, "actuator_reserve": ACTUATOR_RESERVE,
+                    "scaled_obstacle_reserve": OBSTACLE_SCALED_RESERVE,
+                    "raw_connectivity_reserve": len(agents) * CONNECTIVITY_RESERVE_PER_AGENT,
+                },
+                "initialization_wall_s": perf_counter() - started,
+            })
+
+        trace_wall_s = 0.0
+        failed_step = terminal_exception = None
+        qp_failures = []
+        unapplied_controls = {}
+        termination = "completed"
+        for tick in range(self.steps):
+            started = perf_counter()
+            positions = {i: agent.position for i, agent in agents.items()}
+            timings = {"position_snapshot_wall_s": perf_counter() - started}
+            record: dict[str, Any] = {
+                "tick": tick, "time_start": tick * self.dt, "time_end": (tick + 1) * self.dt,
+                "positions": positions, "committed": False,
+            }
+            controls = {}
+            try:
+                decision = controller.solve_tick(positions, self.env, graph=graph, eta=self.fast_eta,
+                                                 target_center=self.fast_target_center, sigma=self.fast_sigma,
+                                                 epsilon=self.fast_epsilon)
+                timings.update(decision.timings)
+                if trace is not None:
+                    record.update(decision.record())
+                if decision.failure_kind is not None:
+                    failed_step, termination = tick, decision.failure_kind
+                    if decision.solve is not None:
+                        qp_failures.append({
+                            "step": tick, "agent_id": None, "solver_status": decision.solve.attempts[-1].status,
+                            "failure_kind": termination, "reason": decision.failure_detail,
+                        })
+                else:
+                    started = perf_counter()
+                    controls = decision.controls
+                    if controls.keys() != agents.keys():
+                        raise ValueError("A verified joint control is required for every agent.")
+                    candidates = {i: replace(agent) for i, agent in agents.items()}
+                    for i, candidate in candidates.items():
+                        candidate.euler_step(controls[i], self.dt)
+                        if not all(isfinite(v) for v in (*candidate.position, *candidate.velocity)):
+                            raise NumericalGuardError(f"Nonfinite plant candidate for agent {i}.")
+                    timings["plant_staging_wall_s"] = perf_counter() - started
+
+                    started = perf_counter()
+                    for i, candidate in candidates.items():
+                        agents[i].position, agents[i].velocity = candidate.position, candidate.velocity
+                        controls_history[i].append(controls[i])
+                    record.update(committed=True, controls=controls,
+                                  positions_after={i: candidate.position for i, candidate in candidates.items()})
+                    timings["control_commit_wall_s"] = perf_counter() - started
+            except Exception as exc:
+                failed_step = tick
+                termination = "numerical_guard" if isinstance(exc, NumericalGuardError) else "exception"
+                terminal_exception = {"type": type(exc).__name__, "message": str(exc), "traceback": traceback.format_exc()}
+                record.update(failure_kind=termination, failure_detail=terminal_exception)
+                unapplied_controls = controls
+
+            if record["committed"]:
+                sample = self.env.agent_positions()
+                trajectories.append(sample)
+                min_distances.append(self._min_inter_agent_distance(sample))
+                min_clearances.append(self._min_obstacle_clearance(sample))
+                self._update_first_target_entry(entries, tick + 1)
+            if trace is not None:
+                started = perf_counter()
+                trace.write("tick", {"record": {**record, "timings": timings}})
+                trace_wall_s += perf_counter() - started
+            if failed_step is not None:
+                break
+
+        steps_completed = len(trajectories) - 1
+        if trace is not None:
+            trace.write("footer", {
+                "termination_reason": termination, "termination_step": failed_step,
+                "steps_completed": steps_completed, "trace_write_wall_s": trace_wall_s,
+            })
+        infeasible_step = failed_step if termination in {"original_qp_infeasible", "reserve_induced_qp_infeasibility"} else None
+        return SimulationResult(
+            trajectories=trajectories, min_obstacle_clearance=min_clearances, min_inter_agent_distance=min_distances,
+            first_target_entry_step=entries, control_history=controls_history, fast_w_norm={}, fast_z_c={}, fast_z_clf={},
+            fast_y_c={}, fast_y_clf={}, fast_max_abs_z_pair_self={}, fast_max_abs_y_pair_self={},
+            lambda2_comm=[], lambda2_cons=[], stopped_early=failed_step is not None,
+            infeasible_step=infeasible_step, infeasible_agent_id=None, infeasible_diagnostics=None,
+            termination_reason=termination, termination_step=failed_step, steps_configured=self.steps,
+            steps_completed=steps_completed, qp_failures=qp_failures, unapplied_controls=unapplied_controls,
+            termination_exception=terminal_exception,
+        )
+
     def run(
-        self, *, robust_trace: RobustTraceWriter | None = None, provenance: dict[str, Any] | None = None,
+        self, *, robust_trace: RobustTraceWriter | None = None,
+        centralized_exact_trace: CentralizedExactTraceWriter | None = None,
+        provenance: dict[str, Any] | None = None,
     ) -> SimulationResult:
         """Run the simulation and return trajectories plus metric time-series."""
 
+        if isinstance(self.controller, CentralizedExactController):
+            if robust_trace is not None:
+                raise ValueError("Robust trace recording requires robust simulator mode.")
+            return self._run_centralized_exact(centralized_exact_trace, provenance or {})
+        if centralized_exact_trace is not None:
+            raise ValueError("Centralized-exact trace recording requires centralized_exact mode.")
         if self._robust_runtime is not None:
             if self._robust_has_run:
                 raise ValueError("A robust simulator instance runs one experiment.")

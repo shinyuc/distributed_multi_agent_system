@@ -279,9 +279,9 @@ def load_config(path: str) -> Config:
     if target.epsilon <= 0:
         raise ValueError(f"target.epsilon must be > 0, got {target.epsilon}.")
     controller.mode = controller.mode.lower()
-    if controller.mode not in {"distributed", "centralized"}:
+    if controller.mode not in {"distributed", "centralized", "centralized_exact"}:
         raise ValueError(
-            f"controller.mode must be 'distributed' or 'centralized', got {controller.mode!r}."
+            f"controller.mode must be 'distributed', 'centralized', or 'centralized_exact', got {controller.mode!r}."
         )
     if controller.clf_coupling not in {"gated", "communication"}:
         raise ValueError(

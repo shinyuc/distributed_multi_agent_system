@@ -15,4 +15,8 @@ def build_controller(config: ControllerConfig) -> Controller:
         return DistributedController(config)
     if mode == "centralized":
         return CentralizedController(config)
+    if mode == "centralized_exact":
+        from controller.centralized_exact_controller import CentralizedExactController
+
+        return CentralizedExactController(config)
     raise ValueError(f"Unsupported controller.mode: {config.mode!r}")

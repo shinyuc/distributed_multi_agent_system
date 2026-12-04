@@ -10,13 +10,17 @@ import subprocess
 import sys
 from dataclasses import replace
 from datetime import datetime
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 
+from analysis.hold_safety import summarize_centralized_exact_holds
 from config import load_config
+from controller.centralized_exact_qp import OSQP_ALGEBRA, OSQP_SETTINGS
 from controller.controller_factory import build_controller
 from controller.local_qp import local_qp_solver_metadata
+from diagnostics.centralized_exact_stream import VERSION as CENTRALIZED_EXACT_TRACE_VERSION, CentralizedExactTraceWriter
 from diagnostics.robust_provenance import run_provenance
 from diagnostics.robust_stream import VERSION, RobustTraceWriter
 from models.agent import AgentState
@@ -372,7 +376,25 @@ def main() -> None:
         estimator_seed=cfg.simulation.seed,
     )
 
-    if cfg.controller.robust_connectivity.enabled:
+    exact_trace_path = None
+    if cfg.controller.mode == "centralized_exact":
+        provenance = run_provenance(cfg, args.config, root=Path(__file__).resolve().parent)
+        exact_trace_path = out_dir / "centralized_exact.jsonl"
+        run_meta.pop("local_qp_solver")
+        try:
+            solver_version = version("osqp")
+        except PackageNotFoundError:
+            solver_version = None
+        run_meta.update(
+            centralized_exact_trace_format_version=CENTRALIZED_EXACT_TRACE_VERSION,
+            centralized_exact_provenance=provenance,
+            centralized_exact_solver={"name": "OSQP", "version": solver_version,
+                                      "algebra": OSQP_ALGEBRA, "settings": OSQP_SETTINGS},
+        )
+        _write_run_meta(out_dir, run_meta)
+        with CentralizedExactTraceWriter(exact_trace_path) as trace:
+            result = simulator.run(centralized_exact_trace=trace, provenance=provenance)
+    elif cfg.controller.robust_connectivity.enabled:
         provenance = run_provenance(cfg, args.config, root=Path(__file__).resolve().parent)
         run_meta.update(robust_trace_format_version=VERSION, robust_provenance=provenance)
         _write_run_meta(out_dir, run_meta)
@@ -389,6 +411,8 @@ def main() -> None:
         target_center=cfg.target.center,
         target_sigma=cfg.target.Sigma,
     )
+    if exact_trace_path is not None:
+        report["analytic_hold_safety"] = summarize_centralized_exact_holds(exact_trace_path)
     early = not report["horizon"]["horizon_completed"]
     note = interval_note(report)
     status = short_status(report)
@@ -455,8 +479,8 @@ def main() -> None:
                 "initialization_log_path": cfg.agents.initialization_log_path,
                 "dt": cfg.simulation.dt,
                 "steps": cfg.simulation.steps,
-                "fast_substeps": cfg.fast_dynamics.substeps,
-                "clf_coupling": cfg.controller.clf_coupling,
+                "fast_substeps": 0 if exact_trace_path is not None else cfg.fast_dynamics.substeps,
+                "clf_coupling": None if exact_trace_path is not None else cfg.controller.clf_coupling,
                 "steps_configured": result.steps_configured,
                 "steps_completed": result.steps_completed,
                 "horizon_completed": result.horizon_completed,
@@ -527,39 +551,39 @@ def main() -> None:
         f"overall minimum inter-agent distance ({note}):",
         f"{overall_inter_agent:.6f}" if overall_inter_agent is not None else "N/A",
     )
-    tol_conn = 1e-8
-    min_lambda2_comm = min(result.lambda2_comm) if result.lambda2_comm else 0.0
-    min_lambda2_cons = min(result.lambda2_cons) if result.lambda2_cons else 0.0
-    comm_connected_all_time = all(v > tol_conn for v in result.lambda2_comm)
-    cons_connected_all_time = all(v > tol_conn for v in result.lambda2_cons)
-    print(f"minimum lambda2_comm ({note}):", f"{min_lambda2_comm:.6e}")
-    print(f"minimum lambda2_cons ({note}):", f"{min_lambda2_cons:.6e}")
-    print(f"Graph A (||x_i-x_j|| < d_c) connected at all sampled times ({note}):", comm_connected_all_time)
-    print(
-        f"Graph B (||x_i-x_j|| <= d_c-epsilon_c) connected at all sampled times ({note}):",
-        cons_connected_all_time,
-    )
-
-    _plot_connectivity_series(
-        values=result.lambda2_comm,
-        dt=cfg.simulation.dt,
-        title="Algebraic Connectivity (Communication Graph)",
-        ylabel="lambda2_comm",
-        save_path=out_dir / "lambda2_comm.png",
-        t_configured=report["horizon"]["t_configured"],
-        status_text=status,
-        terminated_early=early,
-    )
-    _plot_connectivity_series(
-        values=result.lambda2_cons,
-        dt=cfg.simulation.dt,
-        title="Algebraic Connectivity (Conservative Graph)",
-        ylabel="lambda2_cons",
-        save_path=out_dir / "lambda2_cons.png",
-        t_configured=report["horizon"]["t_configured"],
-        status_text=status,
-        terminated_early=early,
-    )
+    if exact_trace_path is None:
+        tol_conn = 1e-8
+        min_lambda2_comm = min(result.lambda2_comm) if result.lambda2_comm else 0.0
+        min_lambda2_cons = min(result.lambda2_cons) if result.lambda2_cons else 0.0
+        comm_connected_all_time = all(v > tol_conn for v in result.lambda2_comm)
+        cons_connected_all_time = all(v > tol_conn for v in result.lambda2_cons)
+        print(f"minimum lambda2_comm ({note}):", f"{min_lambda2_comm:.6e}")
+        print(f"minimum lambda2_cons ({note}):", f"{min_lambda2_cons:.6e}")
+        print(f"Graph A (||x_i-x_j|| < d_c) connected at all sampled times ({note}):", comm_connected_all_time)
+        print(
+            f"Graph B (||x_i-x_j|| <= d_c-epsilon_c) connected at all sampled times ({note}):",
+            cons_connected_all_time,
+        )
+        _plot_connectivity_series(
+            values=result.lambda2_comm,
+            dt=cfg.simulation.dt,
+            title="Algebraic Connectivity (Communication Graph)",
+            ylabel="lambda2_comm",
+            save_path=out_dir / "lambda2_comm.png",
+            t_configured=report["horizon"]["t_configured"],
+            status_text=status,
+            terminated_early=early,
+        )
+        _plot_connectivity_series(
+            values=result.lambda2_cons,
+            dt=cfg.simulation.dt,
+            title="Algebraic Connectivity (Conservative Graph)",
+            ylabel="lambda2_cons",
+            save_path=out_dir / "lambda2_cons.png",
+            t_configured=report["horizon"]["t_configured"],
+            status_text=status,
+            terminated_early=early,
+        )
     for agent_id in sorted(result.first_target_entry_step):
         first_step = result.first_target_entry_step[agent_id]
         entered = first_step is not None
