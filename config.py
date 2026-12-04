@@ -76,6 +76,7 @@ class RobustConnectivityConfig:
     actuator_box_reserve: float = 1e-3
     estimator_seed: int | None = None
     debug_output: bool = False
+    obstacle_scaled_reserve: float = 3e-6
 
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
@@ -95,7 +96,8 @@ class RobustConnectivityConfig:
         if self.gradient_error_margin is None:
             object.__setattr__(self, "gradient_error_margin", gradient_default)
         for name in ("lambda_error_margin", "gradient_error_margin", "numerical_reserve",
-                     "consensus_warmup_s", "coupled_warmup_s", "actuator_box_reserve"):
+                     "consensus_warmup_s", "coupled_warmup_s", "actuator_box_reserve",
+                     "obstacle_scaled_reserve"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, Real) or not isfinite(value) or value < 0:
                 raise ValueError(f"robust_connectivity.{name} must be finite and nonnegative.")

@@ -135,7 +135,7 @@ def test_unreserved_zero_error_rows_and_other_rows_match_legacy(network):
     robust = local_data(
         network, estimate=ConnectivityEstimate(0, lam, beta), obstacles=[obstacle],
         robust_connectivity=replace(ROBUST, lambda_error_margin=0.0, gradient_error_margin=0.0,
-                                    actuator_box_reserve=0.0),
+                                    actuator_box_reserve=0.0, obstacle_scaled_reserve=0.0),
     )
     assert robust.P == exact.P and robust.q == exact.q == [0.0, 0.0]
     assert list(robust.robust_rows) == list(range(index, index + 4))
@@ -357,7 +357,7 @@ def test_robust_policy_rejects_ineligible_status(network, monkeypatch, status):
 
 def test_scaled_residual_cannot_hide_positive_intended_residual(network, monkeypatch):
     qp = local_data(network, estimate=ConnectivityEstimate(0, 0.05, (1e9, 0.0)))
-    monkeypatch.setattr(local, "_solve_local_qp_osqp", lambda qp: local.LocalQPSolveResult(
+    monkeypatch.setattr(local, "_solve_local_qp_osqp", lambda qp, **_: local.LocalQPSolveResult(
         (0.0, 0.0), True, "optimal", "optimal"))
     result = local.solve_local_qp_detailed(qp)
     assert not result.success
@@ -375,7 +375,7 @@ def test_scaled_residual_cannot_hide_positive_intended_residual(network, monkeyp
     ((float("nan"), 0.0), "nonfinite decision"),
 ])
 def test_candidate_checks_box_and_other_hard_rows(network, monkeypatch, candidate, reason):
-    monkeypatch.setattr(local, "_solve_local_qp_osqp", lambda qp: local.LocalQPSolveResult(
+    monkeypatch.setattr(local, "_solve_local_qp_osqp", lambda qp, **_: local.LocalQPSolveResult(
         candidate, True, "optimal", "optimal"))
     result = local.solve_local_qp_detailed(local_data(network, enable_connectivity_constraint=False))
     assert not result.success and reason in result.reason
@@ -400,7 +400,7 @@ def test_controller_fixture_success_rejection_and_state_preservation(network, mo
     estimates = {i: ConnectivityEstimate(i, 0.4, (0.8, -0.25)) for i in agents}
     assert joint.compute_controls(env, **kwargs, connectivity_estimates=estimates).keys() == agents.keys()
 
-    monkeypatch.setattr(local, "_solve_local_qp_osqp", lambda qp: local.LocalQPSolveResult(
+    monkeypatch.setattr(local, "_solve_local_qp_osqp", lambda qp, **_: local.LocalQPSolveResult(
         (0.0, 0.0), True, "optimal", "optimal"))
     with pytest.raises(LocalQPInfeasibleError) as rejected:
         controller.compute_control(agents[0], env, **kwargs)

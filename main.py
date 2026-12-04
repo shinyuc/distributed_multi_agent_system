@@ -224,7 +224,7 @@ def _print_infeasible_rows_near_violation(
             if rec.get("solve_ok"):
                 continue
             print(
-                f"[DEBUG infeasible qp] first at step={step}, agent={agent}, "
+                f"[DEBUG QP failure] first at step={step}, agent={agent}, "
                 f"reason={rec.get('solve_reason')}"
             )
             row_labels = rec.get("row_labels", [])
@@ -233,7 +233,7 @@ def _print_infeasible_rows_near_violation(
             for label, a_row, b_val in zip(row_labels, A, b):
                 residual_zero = -float(b_val)
                 print(
-                    f"[DEBUG infeasible row] step={step}, agent={agent}, label={label}, "
+                    f"[DEBUG failed QP row] step={step}, agent={agent}, label={label}, "
                     f"A=({float(a_row[0]):.6f}, {float(a_row[1]):.6f}), "
                     f"b={float(b_val):.6f}, residual_zero={residual_zero:.6f}"
                 )

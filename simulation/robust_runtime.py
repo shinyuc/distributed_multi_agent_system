@@ -274,12 +274,19 @@ def _with_active_rank(qp: dict[str, Any]) -> dict[str, Any]:
         return {**qp, **counts, "active_row_rank": None, "active_row_count": None,
                 "active_zero_normal_count": None, "dependent_active_nonzero_count": None}
     ux, uy = qp["u_solver"]
+    obstacle_rows = {row["label"]: row for row in (qp.get("acceptance") or {}).get("obstacle_residuals", ())}
     active = []
     for index, ((a, b), rhs) in enumerate(zip(qp["A_raw"], qp["b_raw"], strict=True)):
         if index in disabled:
             continue
-        scale = max(hypot(a, b), abs(rhs), 1e-8)
-        if abs(a * ux + b * uy - rhs) <= 1e-5 * scale:
+        obstacle = obstacle_rows.get(qp["row_labels"][index]) if obstacle_rows else None
+        if obstacle is None:
+            scale = max(hypot(a, b), abs(rhs), 1e-8)
+            near_active = abs(a * ux + b * uy - rhs) <= 1e-5 * scale
+        else:
+            scale = obstacle["scale"]
+            near_active = abs(a / scale * ux + b / scale * uy - obstacle["solver_scaled_rhs"]) <= 1e-5
+        if near_active:
             active.append((a / scale, b / scale))
     rank = int(np.linalg.matrix_rank(active)) if active else 0
     zero = sum(normal == (0.0, 0.0) for normal in active)

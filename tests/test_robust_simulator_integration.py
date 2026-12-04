@@ -295,9 +295,9 @@ def test_failed_candidate_rolls_back_full_tick(monkeypatch, kind):
         import controller.local_qp as local
         solve = local._solve_local_qp_osqp
 
-        def fail(data):
+        def fail(data, **options):
             if data.connectivity.estimate.agent_id != 1:
-                return solve(data)
+                return solve(data, **options)
             if kind == "infeasible":
                 return LocalQPSolveResult((0, 0), False, "solver status=infeasible", "infeasible")
             row = next(iter(data.robust_rows.values()))
@@ -332,7 +332,11 @@ def test_failed_candidate_rolls_back_full_tick(monkeypatch, kind):
     if kind == "infeasible":
         assert result.local_qp_failure_kind == "solver_reported_infeasible"
     elif kind == "rejected_residual":
-        assert "Positive unscaled" in str(result.qp_failure_diagnostics[1]["acceptance"]["failures"])
+        failed_qp = result.qp_failure_diagnostics[1]
+        assert result.local_qp_failure_kind == "numerical_retry_failure"
+        assert diag.failure["failure_kind"] == "numerical_retry_failure"
+        assert failed_qp["numerical_retry"]["retry_failure_kind"] == "solver_numerical_rejection"
+        assert "Positive unscaled" in str(failed_qp["acceptance"]["failures"])
     elif kind == "fast":
         assert diag.failure["stage"] == "fast_update" and diag.failure["substep"] == 1
     else:

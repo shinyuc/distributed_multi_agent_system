@@ -10,7 +10,7 @@ from typing import Any
 
 from controller.base_controller import Controller
 from controller.centralized_controller import CentralizedQPInfeasibleError
-from controller.distributed_controller import DistributedController, LocalQPInfeasibleError
+from controller.distributed_controller import DistributedController, LocalQPInfeasibleError, robust_qp_failure_kind
 from controller.fast_dynamics import alpha_ij_connectivity, connectivity_sigma, update_fast_state
 from controller.robust_connectivity import aggregate_connectivity_multiplier
 from connectivity_estimation.geometry import GraphParameters
@@ -425,37 +425,37 @@ class Simulator:
 
         return _lambda2_from_adj(adj_comm), _lambda2_from_adj(adj_cons)
 
-    def _print_infeasibility_diagnostics(self, diagnostics: dict[str, object]) -> None:
+    def _print_qp_failure_diagnostics(self, diagnostics: dict[str, object]) -> None:
         step = diagnostics.get("step_idx")
         agent_id = diagnostics.get("agent_id")
-        print(f"[QP INFEASIBLE] first infeasible step={step}, agent={agent_id}")
-        print(f"[QP INFEASIBLE] solver_status={diagnostics.get('solver_status')}")
+        print(f"[QP FAILURE] failed step={step}, agent={agent_id}")
+        print(f"[QP FAILURE] solver_status={diagnostics.get('solver_status')}")
         positions = diagnostics.get("positions")
         if isinstance(positions, dict):
-            print(f"[QP INFEASIBLE] positions={positions}")
+            print(f"[QP FAILURE] positions={positions}")
         pairwise_distances = diagnostics.get("pairwise_distances")
         if isinstance(pairwise_distances, list):
-            print(f"[QP INFEASIBLE] pairwise_distances={pairwise_distances}")
-        print(f"[QP INFEASIBLE] lambda2={diagnostics.get('lambda_2')}")
-        print(f"[QP INFEASIBLE] v2={diagnostics.get('v2')}")
-        print(f"[QP INFEASIBLE] decision_dim={diagnostics.get('decision_dim')}")
+            print(f"[QP FAILURE] pairwise_distances={pairwise_distances}")
+        print(f"[QP FAILURE] lambda2={diagnostics.get('lambda_2')}")
+        print(f"[QP FAILURE] v2={diagnostics.get('v2')}")
+        print(f"[QP FAILURE] decision_dim={diagnostics.get('decision_dim')}")
         constraint_counts = diagnostics.get("constraint_counts")
         if isinstance(constraint_counts, dict):
-            print(f"[QP INFEASIBLE] constraint_counts={constraint_counts}")
-        print(f"[QP INFEASIBLE] beta_i={diagnostics.get('beta_i')}")
+            print(f"[QP FAILURE] constraint_counts={constraint_counts}")
+        print(f"[QP FAILURE] beta_i={diagnostics.get('beta_i')}")
         fast_states = diagnostics.get("fast_states")
         if isinstance(fast_states, dict):
-            print(f"[QP INFEASIBLE] fast_states={fast_states}")
+            print(f"[QP FAILURE] fast_states={fast_states}")
         block_feasibility = diagnostics.get("block_feasibility")
         if isinstance(block_feasibility, dict):
-            print(f"[QP INFEASIBLE] block_feasibility={block_feasibility}")
+            print(f"[QP FAILURE] block_feasibility={block_feasibility}")
         row_labels = diagnostics.get("row_labels")
         A = diagnostics.get("A")
         b = diagnostics.get("b")
         if isinstance(row_labels, list) and isinstance(A, list) and isinstance(b, list):
             for label, a_row, b_val in zip(row_labels, A, b):
                 print(
-                    f"[QP INFEASIBLE ROW] label={label}, "
+                    f"[QP FAILURE ROW] label={label}, "
                     f"A={a_row}, b={b_val}"
                 )
         row_decomposition = diagnostics.get("row_decomposition")
@@ -466,7 +466,7 @@ class Simulator:
                     if not isinstance(row, dict):
                         continue
                     print(
-                        "[QP INFEASIBLE PAIRWISE] "
+                        "[QP FAILURE PAIRWISE] "
                         f"label={row.get('label')}, h_ij={row.get('h_ij')}, "
                         f"raw_mismatch={row.get('raw_mismatch')}, "
                         f"weighted_mismatch={row.get('weighted_mismatch')}, "
@@ -478,7 +478,7 @@ class Simulator:
             clf = row_decomposition.get("clf")
             if isinstance(clf, dict):
                 print(
-                    "[QP INFEASIBLE CLF] "
+                    "[QP FAILURE CLF] "
                     f"label={clf.get('label')}, V_i={clf.get('V_i')}, h_i={clf.get('h_i')}, "
                     f"W_i={clf.get('W_i')}, gradient_term={clf.get('gradient_term_for_A')}, "
                     f"gamma3W={clf.get('gamma3W')}, coupling_sum={clf.get('coupling_sum')}, "
@@ -491,7 +491,7 @@ class Simulator:
                         if not isinstance(term, dict):
                             continue
                         print(
-                            "[QP INFEASIBLE CLF TERM] "
+                            "[QP FAILURE CLF TERM] "
                             f"neighbor={term.get('neighbor')}, h_ij={term.get('h_ij')}, "
                             f"h_i={term.get('h_i')}, h_j={term.get('h_j')}, "
                             f"raw_mismatch={term.get('raw_mismatch')}, "
@@ -500,7 +500,7 @@ class Simulator:
             connectivity = row_decomposition.get("connectivity")
             if isinstance(connectivity, dict):
                 print(
-                    "[QP INFEASIBLE CONNECTIVITY] "
+                    "[QP FAILURE CONNECTIVITY] "
                     f"label={connectivity.get('label')}, beta_i={connectivity.get('beta_i')}, "
                     f"lambda2_over_N={connectivity.get('lambda2_over_N')}, "
                     f"eta_over_N={connectivity.get('eta_over_N')}, "
@@ -516,7 +516,7 @@ class Simulator:
                         if not isinstance(term, dict):
                             continue
                         print(
-                            "[QP INFEASIBLE CONNECTIVITY TERM] "
+                            "[QP FAILURE CONNECTIVITY TERM] "
                             f"neighbor={term.get('neighbor')}, h_ij={term.get('h_ij')}, "
                             f"raw_mismatch={term.get('raw_mismatch')}, "
                             f"weighted_term={term.get('weighted_term')}"
@@ -676,6 +676,8 @@ class Simulator:
                 failure["estimator"] = asdict(exc.failure)
                 failure["agent_id"] = exc.failure.agent_id
                 failure["code"] = exc.failure.code
+            if isinstance(exc, LocalQPInfeasibleError):
+                failure["failure_kind"] = exc.diagnostics.get("failure_kind")
             if record is not None:
                 record["failure"] = failure
                 runtime.record_tick(record)
@@ -698,15 +700,13 @@ class Simulator:
         binary = [self._evaluate_binary_connectivity(positions) for positions in trajectories]
         failures = []
         for i, info in qp_failures.items():
-            status = str(info.get("solver_status"))
-            if status.startswith("solver status="):
+            status = info.get("solver_status")
+            if isinstance(status, str) and status.startswith("solver status="):
                 status = _solver_status_from_reason(status)
             failures.append({
-                "agent_id": i, "step": tick, "solver_status": status,
+                "agent_id": i, "step": tick, "solver_status": str(status),
                 "solver_reason": str(info.get("solve_reason", status)),
-                "failure_kind": ("solver_inaccurate" if status.endswith("_inaccurate")
-                                 else "solver_reported_infeasible" if status in SOLVER_INFEASIBLE_STATUSES
-                                 else "solver_numerical_failure"),
+                "failure_kind": info.get("failure_kind") or robust_qp_failure_kind(status),
             })
         kinds = {entry["failure_kind"] for entry in failures}
         return SimulationResult(
@@ -843,7 +843,7 @@ class Simulator:
                             "solver_status": _solver_status_from_reason(exc.diagnostics.get("solver_status")),
                             "solver_reason": str(exc.diagnostics.get("solver_status")),
                         }]
-                        self._print_infeasibility_diagnostics(exc.diagnostics)
+                        self._print_qp_failure_diagnostics(exc.diagnostics)
                         break
                     for agent in self.agents:
                         ux, uy = controls[agent.agent_id]
@@ -879,7 +879,7 @@ class Simulator:
                             )
                         except LocalQPInfeasibleError as exc:
                             step_failures.append(exc)
-                            self._print_infeasibility_diagnostics(exc.diagnostics)
+                            self._print_qp_failure_diagnostics(exc.diagnostics)
                             continue
                         ux, uy = controls[agent.agent_id]
                         u_norm = sqrt(ux * ux + uy * uy)

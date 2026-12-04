@@ -31,7 +31,22 @@ class LocalQPInfeasibleError(RuntimeError):
         self.step_idx = step_idx
         self.agent_id = agent_id
         self.diagnostics = diagnostics
-        super().__init__(f"Local QP infeasible at step={step_idx}, agent={agent_id}.")
+        reason = diagnostics.get("solve_reason", diagnostics.get("solver_status"))
+        kind = diagnostics.get("failure_kind")
+        detail = f"{kind}: {reason}" if kind else reason
+        super().__init__(f"Local QP failed at step={step_idx}, agent={agent_id}: {detail}")
+
+
+def robust_qp_failure_kind(status: str | None) -> str:
+    if status == "infeasible":
+        return "solver_reported_infeasible"
+    if status is not None and status.endswith("_inaccurate"):
+        return "solver_inaccurate"
+    if status in (None, "solver_error", "exception"):
+        return "solver_execution_failure"
+    if status == "optimal":
+        return "solver_numerical_rejection"
+    return "solver_status_rejected"
 
 
 class DistributedController(Controller):
@@ -373,14 +388,24 @@ class DistributedController(Controller):
                 runtime_kwargs=kwargs,
             )
         if robust_mode:
+            retry = solve_result.numerical_retry
+            failure_kind = None if solve_ok else robust_qp_failure_kind(solve_result.status)
             diagnostic = {
                 "step_idx": step_idx,
                 "agent_id": agent.agent_id,
                 "solver_status": solve_result.status,
                 "solver_primal_residual": solve_result.pri_res,
                 "solver_dual_residual": solve_result.dua_res,
+                "solver_iterations": solve_result.num_iters,
                 "solve_reason": reason,
                 "solve_ok": solve_ok,
+                "failure_kind": "numerical_retry_failure" if retry is not None and failure_kind else failure_kind,
+                "numerical_retry": None if retry is None else {
+                    **asdict(retry),
+                    "retry_solver_time": solve_result.solve_time,
+                    "retry_solver_wall_time": solve_result.wall_time,
+                    "retry_failure_kind": failure_kind,
+                },
                 "u_solver": u_star,
                 "u_returned": u_star if solve_ok else None,
                 "row_labels": qp_data.row_labels,

@@ -36,6 +36,7 @@ from controller.robust_qp_acceptance import (
     ELIGIBLE_STATUSES,
     RobustQPAcceptance,
     UnscaledConnectivityRow,
+    UnscaledObstacleRow,
     verify_robust_qp_candidate,
 )
 from models.agent import AgentState, Vector2
@@ -61,8 +62,8 @@ class LocalQPData:
     A: list[list[float]]
     b: list[float]
     row_labels: list[str]
-    # Unscaled rows (a^T u <= b before the positive row scaling in _append_row).
-    # Kept for diagnostics only; the solver uses A/b above.
+    # Unscaled rows before numerical row scaling. Obstacle rows retain their
+    # mathematical RHS; the solver uses A/b above.
     A_raw: list[list[float]] = field(default_factory=list)
     b_raw: list[float] = field(default_factory=list)
     robust_u_max: float | None = None
@@ -70,11 +71,12 @@ class LocalQPData:
     connectivity: LocalConnectivityDiagnostics | None = None
     disabled_rows: tuple[int, ...] = ()
     optimization_u_max: float | None = None
+    obstacle_rows: dict[int, UnscaledObstacleRow] = field(default_factory=dict)
 
 
 @dataclass
 class LocalQPSolveResult:
-    """Outcome of one local QP solve, including the unmodified solver status."""
+    """Final local QP outcome, with the initial attempt retained on retry."""
 
     u: tuple[float, float]
     success: bool
@@ -86,6 +88,14 @@ class LocalQPSolveResult:
     pri_res: float | None = None
     dua_res: float | None = None
     robust_acceptance: RobustQPAcceptance | None = None
+    numerical_retry: LocalQPNumericalRetry | None = None
+
+
+@dataclass(frozen=True)
+class LocalQPNumericalRetry:
+    initial: LocalQPSolveResult
+    settings: dict[str, Any]
+    wall_time: float
 
 
 def solve_local_qp(qp_data: LocalQPData) -> tuple[float, float]:
@@ -116,6 +126,8 @@ def solve_local_qp_with_status(
 #   - cvxpy's reporting: iteration count only when a solution is present, solve time =
 #     OSQP run_time, and the same exception messages for solver errors and NaN data.
 _OSQP_SETTINGS = dict(eps_abs=1e-5, eps_rel=1e-5, max_iter=10000, verbose=False, polishing=False)
+_ROBUST_RETRY_OSQP_SETTINGS = {**_OSQP_SETTINGS, "eps_abs": 1e-7, "eps_rel": 1e-7}
+_ROBUST_HARD_ROW_TOLERANCES = dict(eps_abs=1e-5, eps_rel=1e-5)
 # OSQP otherwise picks the first importable backend among cuda, mkl, builtin (or the one named
 # by the OSQP_ALGEBRA_BACKEND environment variable), so installing osqp-cuda / osqp-mkl would
 # silently change the linear solver. The builtin CPU backend is the one all results so far used.
@@ -149,6 +161,11 @@ def local_qp_solver_metadata() -> dict[str, Any]:
         "osqp_version": None,
         "setup": "fresh OSQP instance per QP; no warm start from previous solves",
         "settings": dict(_OSQP_SETTINGS),
+        "robust_numerical_retry": {
+            "max_retries": 1,
+            "settings": dict(_ROBUST_RETRY_OSQP_SETTINGS),
+            "hard_row_acceptance": dict(_ROBUST_HARD_ROW_TOLERANCES),
+        },
         "requested_algebra": _OSQP_ALGEBRA,
         "algebra": None,
         "linear_solver": None,
@@ -180,10 +197,28 @@ def _osqp_residuals(results: Any) -> tuple[float | None, float | None]:
 
 
 def solve_local_qp_detailed(qp_data: LocalQPData) -> LocalQPSolveResult:
-    """Solve local QP and return the solution with the raw solver status."""
+    """Solve the local QP, retrying one fully checked residual rejection in robust mode."""
     result = _solve_local_qp_osqp(qp_data)
     if qp_data.robust_u_max is None:
         return result
+    initial = _verify_robust_local_qp(qp_data, result)
+    acceptance = initial.robust_acceptance
+    assert acceptance is not None
+    # Ineligible statuses, malformed candidates and row evaluation failures do
+    # not authorize a retry. A complete residual check isolates candidate accuracy.
+    if (initial.success or not acceptance.residuals
+            or len(acceptance.residuals) != len(qp_data.row_labels)):
+        return initial
+
+    started = time.perf_counter()
+    retry = _solve_local_qp_osqp(qp_data, settings=_ROBUST_RETRY_OSQP_SETTINGS)
+    final = _verify_robust_local_qp(qp_data, retry)
+    return replace(final, numerical_retry=LocalQPNumericalRetry(
+        initial, dict(_ROBUST_RETRY_OSQP_SETTINGS), time.perf_counter() - started,
+    ))
+
+
+def _verify_robust_local_qp(qp_data: LocalQPData, result: LocalQPSolveResult) -> LocalQPSolveResult:
     if not result.success or result.status != "optimal":
         reason = (
             f"Robust mode requires optimal status, received {result.status}."
@@ -198,7 +233,8 @@ def solve_local_qp_detailed(qp_data: LocalQPData) -> LocalQPSolveResult:
             result.u, decision_dim=2, control_dim=2, u_max=qp_data.robust_u_max,
             A=qp_data.A, b=qp_data.b, labels=qp_data.row_labels,
             connectivity_rows=qp_data.robust_rows,
-            eps_abs=_OSQP_SETTINGS["eps_abs"], eps_rel=_OSQP_SETTINGS["eps_rel"],
+            obstacle_rows=qp_data.obstacle_rows,
+            **_ROBUST_HARD_ROW_TOLERANCES,
         )
     except (ArithmeticError, ValueError) as exc:
         acceptance = RobustQPAcceptance((f"Residual verification failed: {exc}",))
@@ -207,7 +243,9 @@ def solve_local_qp_detailed(qp_data: LocalQPData) -> LocalQPSolveResult:
     return replace(result, robust_acceptance=acceptance)
 
 
-def _solve_local_qp_osqp(qp_data: LocalQPData) -> LocalQPSolveResult:
+def _solve_local_qp_osqp(
+    qp_data: LocalQPData, *, settings: dict[str, Any] | None = None,
+) -> LocalQPSolveResult:
     # Fallback policy: if assembly/solve fails or problem is not solved reliably,
     # return (0.0, 0.0) so control remains well-defined and simulation can continue.
     try:
@@ -250,7 +288,10 @@ def _solve_local_qp_osqp(qp_data: LocalQPData) -> LocalQPSolveResult:
 
         t0 = time.perf_counter()
         solver = osqp.OSQP(algebra=_OSQP_ALGEBRA)
-        solver.setup(sp.csc_matrix(P), q, sp.csc_matrix(A), np.full(b.shape, -np.inf), b, **_OSQP_SETTINGS)
+        if settings is None:
+            # Resolve the default at call time so temporary solver overrides apply.
+            settings = _OSQP_SETTINGS
+        solver.setup(sp.csc_matrix(P), q, sp.csc_matrix(A), np.full(b.shape, -np.inf), b, **settings)
         results = solver.solve(raise_error=False)
         wall = time.perf_counter() - t0
         status = _OSQP_STATUS.get(results.info.status_val, "solver_error")
@@ -278,6 +319,10 @@ def _solve_local_qp_osqp(qp_data: LocalQPData) -> LocalQPSolveResult:
         return LocalQPSolveResult((0.0, 0.0), False, f"exception: {exc}", "exception")
 
 
+def _row_scale(a_x: float, a_y: float, b: float) -> float:
+    return max(math.sqrt(a_x * a_x + a_y * a_y), abs(b), 1e-8)
+
+
 def _append_row(
     A: list[list[float]],
     b: list[float],
@@ -293,8 +338,7 @@ def _append_row(
     a0 = float(a_row[0])
     a1 = float(a_row[1])
     b_scalar = float(b_val)
-    a_norm = math.sqrt(a0 * a0 + a1 * a1)
-    s = max(a_norm, abs(b_scalar), 1e-8)
+    s = _row_scale(a0, a1, b_scalar)
 
     A.append([a0 / s, a1 / s])
     b.append(b_scalar / s)
@@ -303,6 +347,22 @@ def _append_row(
         A_raw.append([a0, a1])
         b_raw.append(b_scalar)
     return s
+
+
+def _reserve_obstacle_rows(data: LocalQPData, scaled_reserve: float) -> LocalQPData:
+    """Prepare robust local obstacle rows from the original raw inequalities."""
+    disabled = set(data.disabled_rows)
+    solver_b = data.b.copy()
+    obstacle_rows = {}
+    for index, label in enumerate(data.row_labels):
+        if index in disabled or not label.startswith("obstacle("):
+            continue
+        a_x, a_y = data.A_raw[index]
+        original_rhs = data.b_raw[index]
+        scale = _row_scale(a_x, a_y, original_rhs)
+        solver_b[index] = original_rhs / scale - scaled_reserve
+        obstacle_rows[index] = UnscaledObstacleRow((a_x, a_y), original_rhs, scale)
+    return replace(data, b=solver_b, obstacle_rows=obstacle_rows)
 
 
 def build_pairwise_constraint_row(
@@ -758,8 +818,11 @@ def build_local_qp_data(
     for a_row, b_val, label in build_actuator_box_rows(u_max=box):
         _append_row(A, b, row_labels, a_row, b_val, label, A_raw, b_raw)
 
-    return LocalQPData(
+    data = LocalQPData(
         P=P, q=q, A=A, b=b, row_labels=row_labels, A_raw=A_raw, b_raw=b_raw,
         robust_u_max=u_max if robust_mode else None, robust_rows=robust_rows, connectivity=connectivity,
         disabled_rows=tuple(disabled_rows), optimization_u_max=box if robust_mode else None,
     )
+    if robust_mode:
+        return _reserve_obstacle_rows(data, robust_connectivity.obstacle_scaled_reserve)
+    return data
